@@ -58,7 +58,7 @@ jobs:
 
       # Posted to #android so the broader team sees the gate, not just the CI channel.
       - name: Notify Slack — queued for approval
-        uses: slackapi/slack-github-action@v3.0.3
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID }}
           webhook-type: incoming-webhook
@@ -91,13 +91,13 @@ jobs:
     steps:
       # Fetch the repository with full history so the workflow can create and push commits/tags.
       - name: Checkout this repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       # Install the Java toolchain required by the Gradle publish tasks.
       - name: Set up JDK 11
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: "11"
           distribution: "temurin"
@@ -384,7 +384,7 @@ jobs:
       # directory instead of writing to the bucket itself.
       - name: Hand the staged tree to the upload job
         if: ${{ contains(inputs.publish-targets, 'streamRepo') }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stream-repo-staged
           path: build/staged-repo
@@ -393,7 +393,7 @@ jobs:
 
       - name: Notify Slack on publish failure
         if: failure()
-        uses: slackapi/slack-github-action@v3.0.3
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
           webhook-type: incoming-webhook
@@ -420,13 +420,13 @@ jobs:
       contents: read
     steps:
       - name: Download the staged tree
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stream-repo-staged
           path: build/staged-repo
 
       - name: Publish to the Stream repository
-        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@v1.0.1
+        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@178f8ddfa4c28ba19ba66c1c54f9091b00ef6c40 # v1.5.0
         with:
           staged-directory: build/staged-repo
           channel: ${{ inputs.pre_release && 'snapshots' || 'releases' }}
@@ -437,7 +437,7 @@ jobs:
 
       - name: Notify Slack on upload failure
         if: failure()
-        uses: slackapi/slack-github-action@v3.0.3
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
           webhook-type: incoming-webhook
@@ -476,7 +476,7 @@ jobs:
       ASSET_SOURCE: ${{ needs.publish.outputs.asset_source }}
     steps:
       - name: Checkout the published commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.publish.outputs.sha }}
 
@@ -548,7 +548,7 @@ jobs:
 
       - name: Notify Slack on publish success
         continue-on-error: true
-        uses: slackapi/slack-github-action@v3.0.3
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
           webhook-type: incoming-webhook
@@ -567,7 +567,7 @@ jobs:
 
       - name: Notify Slack on release failure
         if: failure()
-        uses: slackapi/slack-github-action@v3.0.3
+        uses: slackapi/slack-github-action@0bc3581177d9a0f8d555e07689384b376528e8fa # v4.1.0
         with:
           webhook: ${{ secrets.SLACK_WEBHOOK_ANDROID_CICD }}
           webhook-type: incoming-webhook
