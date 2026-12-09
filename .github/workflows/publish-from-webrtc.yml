@@ -426,7 +426,7 @@ jobs:
           path: build/staged-repo
 
       - name: Publish to the Stream repository
-        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@178f8ddfa4c28ba19ba66c1c54f9091b00ef6c40 # v1.5.0
+        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@8a04423d70cb03e6f6133bc050971fa2fc4a79a3 # v1.7.0
         with:
           staged-directory: build/staged-repo
           channel: ${{ inputs.pre_release && 'snapshots' || 'releases' }}
