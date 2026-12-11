@@ -410,6 +410,72 @@ jobs:
                   - type: "mrkdwn"
                     text: "<${{ inputs.webrtc_release_url }}|Upstream release> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
 
+  # Writes this release's SBOM from the one GetStream/webrtc published for the AAR.
+  # The SBOM never blocks a release: it may fail, and the release job does not use its result.
+  sbom:
+    runs-on: { group: github-public-amd64 }
+    needs: publish
+    continue-on-error: true
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      written: ${{ steps.sbom.outputs.written }}
+    steps:
+      - name: Checkout the published commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.publish.outputs.sha }}
+          persist-credentials: false
+
+      # The SBOM records the AAR's SHA-256, so the check below also proves that the
+      # committed AAR is the one GetStream/webrtc's release workflow built.
+      - name: Download and verify the upstream SBOM
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
+          ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          if [ "$ASSET_NAME" = "libwebrtc-repackaged.aar" ]; then
+            upstream_sbom=webrtc-android-repackaged.cdx.json
+          else
+            upstream_sbom=webrtc-android.cdx.json
+          fi
+          gh release download "$UPSTREAM_TAG" --repo GetStream/webrtc --dir upstream --pattern "$upstream_sbom"
+          gh attestation verify "upstream/$upstream_sbom" --repo GetStream/webrtc
+          echo "UPSTREAM_SBOM=$upstream_sbom" >> "$GITHUB_ENV"
+
+      - name: Write the SBOM
+        id: sbom
+        env:
+          UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
+          ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
+          ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
+          VERSION: ${{ needs.publish.outputs.published_version }}
+          REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p sbom
+          python3 .github/scripts/sbom.py \
+            --upstream "upstream/$UPSTREAM_SBOM" \
+            --upstream-file "artifacts/$ASSET_NAME" \
+            --upstream-url "https://github.com/GetStream/webrtc/releases/download/$UPSTREAM_TAG/$UPSTREAM_SBOM" \
+            --name "io.getstream:$ARTIFACT_ID" \
+            --version "$VERSION" \
+            --purl "pkg:maven/io.getstream/$ARTIFACT_ID@$VERSION?type=aar" \
+            --repository "$REPOSITORY" \
+            --file "artifacts/$ASSET_NAME" \
+            --output "sbom/$ARTIFACT_ID.cdx.json"
+          echo "written=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sbom
+          path: sbom
+          if-no-files-found: error
+          retention-days: 7
+
   # Separate job: secrets are injected per job, so this one holds the R2 credential and never the
   # signing key, and the publish job holds the signing key and never the R2 credential.
   upload:
@@ -583,3 +649,25 @@ jobs:
                 elements:
                   - type: "mrkdwn"
                     text: "<${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
+
+  # Attaches the SBOM to the release the release job created or completed.
+  publish-sbom:
+    runs-on: { group: github-public-amd64 }
+    needs: [publish, sbom, release]
+    if: ${{ !cancelled() && needs.sbom.outputs.written == 'true' && needs.release.result == 'success' }}
+    continue-on-error: true
+    timeout-minutes: 10
+    permissions:
+      contents: write # to upload the SBOM to the release
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sbom
+          path: sbom
+
+      - name: Attach the SBOM to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
+          ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
+        run: gh release upload "$RELEASE_TAG" "sbom/$ARTIFACT_ID.cdx.json" --repo "$GITHUB_REPOSITORY"
