@@ -422,11 +422,24 @@ jobs:
     outputs:
       written: ${{ steps.sbom.outputs.written }}
     steps:
-      - name: Checkout the published commit
+      # The script runs from the dispatched commit. Only the AAR is taken from the commit
+      # that the publish job pushed, so no code from another ref runs in this job.
+      - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.publish.outputs.sha }}
           persist-credentials: false
+
+      - name: Take the AAR from the published commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISHED_SHA: ${{ needs.publish.outputs.sha }}
+          ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GITHUB_REPOSITORY/contents/artifacts/$ASSET_NAME?ref=$PUBLISHED_SHA" > "artifacts/$ASSET_NAME"
+          test -s "artifacts/$ASSET_NAME"
 
       # The SBOM records the AAR's SHA-256, so the check below also proves that the
       # committed AAR is the one GetStream/webrtc's release workflow built.
