@@ -1,3 +1,5 @@
+import javax.inject.Inject
+
 plugins {
     id("com.vanniktech.maven.publish") version "0.34.0"
     id("signing")
@@ -10,16 +12,24 @@ repositories {
 }
 
 val publishVariant = (project.findProperty("publishVariant") ?: "default").toString()
-require(publishVariant == "default" || publishVariant == "repackaged") {
-    "publishVariant must be default or repackaged"
+
+// Each variant publishes one AAR from artifacts/ under its own artifact ID.
+private val variantAars = mapOf(
+    "default" to "libwebrtc.aar",
+    "repackaged" to "libwebrtc-repackaged.aar",
+    "audio-only" to "libwebrtc-audio-only.aar",
+)
+require(publishVariant in variantAars) {
+    "publishVariant must be one of ${variantAars.keys.joinToString()}"
 }
 val isRepackaged = publishVariant == "repackaged"
-val mavenArtifactId = if (isRepackaged) {
-    "stream-video-webrtc-android-repackaged"
-} else {
-    "stream-video-webrtc-android"
+val isAudioOnly = publishVariant == "audio-only"
+val mavenArtifactId = when (publishVariant) {
+    "repackaged" -> "stream-video-webrtc-android-repackaged"
+    "audio-only" -> "stream-video-webrtc-android-audioonly"
+    else -> "stream-video-webrtc-android"
 }
-val aarFileName = if (isRepackaged) "libwebrtc-repackaged.aar" else "libwebrtc.aar"
+val aarFileName = variantAars.getValue(publishVariant)
 val aarFile = file("artifacts/$aarFileName")
 
 tasks.register("verifyAar") {
@@ -38,9 +48,9 @@ val androidSourcesJar = tasks.register<Jar>("androidSourcesJar") {
     archiveClassifier.set("sources")
     // This project only contains pre-built AAR artifacts, no source code
     // Create an empty sources jar to satisfy Maven Central requirements.
-    // Leave the other variant's AAR out when both files are in the repo.
+    // Leave the other variants' AARs out when they are in the repo too.
     from(file("artifacts/"))
-    exclude(if (isRepackaged) "libwebrtc.aar" else "libwebrtc-repackaged.aar")
+    exclude(variantAars.values - aarFileName)
     includeEmptyDirs = false
 }
 
@@ -72,6 +82,45 @@ if (isSnapshot) {
     version = "${project.version}-SNAPSHOT"
 }
 
+// The audio-only AAR has the same org.webrtc classes as stream-video-webrtc-android, so the two
+// must never be on one classpath. The audio-only module also declares the capability of
+// stream-video-webrtc-android, so Gradle fails with a capability conflict instead of a
+// duplicate-class error at build time. Every stream-video-webrtc-android version has that
+// capability (it is a module's own coordinates), so this also holds for versions published
+// without Gradle module metadata. Only the audio-only variant publishes a .module file.
+abstract class ComponentFactory @Inject constructor(val factory: SoftwareComponentFactory)
+
+val prebuiltAarComponent = if (isAudioOnly) {
+    val component = objects.newInstance<ComponentFactory>().factory.adhoc("prebuiltAar")
+    fun prebuiltAarElements(name: String, usage: String) = configurations.create(name) {
+        isCanBeConsumed = true
+        isCanBeResolved = false
+        attributes {
+            attribute(Usage.USAGE_ATTRIBUTE, objects.named(usage))
+            attribute(Category.CATEGORY_ATTRIBUTE, objects.named(Category.LIBRARY))
+            attribute(Bundling.BUNDLING_ATTRIBUTE, objects.named(Bundling.EXTERNAL))
+            attribute(LibraryElements.LIBRARY_ELEMENTS_ATTRIBUTE, objects.named("aar"))
+        }
+        outgoing {
+            artifact(aarFile) {
+                type = "aar"
+                extension = "aar"
+            }
+            capability("io.getstream:$mavenArtifactId:${project.version}")
+            capability("io.getstream:stream-video-webrtc-android:${project.version}")
+        }
+    }
+    component.addVariantsFromConfiguration(prebuiltAarElements("apiElements", Usage.JAVA_API)) {
+        mapToMavenScope("compile")
+    }
+    component.addVariantsFromConfiguration(prebuiltAarElements("runtimeElements", Usage.JAVA_RUNTIME)) {
+        mapToMavenScope("runtime")
+    }
+    component
+} else {
+    null
+}
+
 tasks.register("printAllArtifacts") {
     dependsOn(androidSourcesJar, javadocJar)
 
@@ -100,12 +149,18 @@ mavenPublishing {
     )
 
     pom {
-        name.set(if (isRepackaged) "WebRTC Android Repackaged" else "WebRTC Android")
+        name.set(
+            when {
+                isRepackaged -> "WebRTC Android Repackaged"
+                isAudioOnly -> "WebRTC Android Audio Only"
+                else -> "WebRTC Android"
+            }
+        )
         description.set(
-            if (isRepackaged) {
-                "WebRTC library for Android (io.getstream.webrtc)"
-            } else {
-                "WebRTC library for Android"
+            when {
+                isRepackaged -> "WebRTC library for Android (io.getstream.webrtc)"
+                isAudioOnly -> "Audio-only WebRTC library for Android"
+                else -> "WebRTC library for Android"
             }
         )
         url.set("https://github.com/GetStream/stream-video-android-webrtc")
@@ -150,7 +205,12 @@ afterEvaluate {
     publishing {
         publications.create<MavenPublication>("prebuitltAar") {
             // Add pre-built AAR and the sources/javadoc jars
-            artifact(aarFile)
+            if (prebuiltAarComponent != null) {
+                from(prebuiltAarComponent)
+                pom.packaging = "aar"
+            } else {
+                artifact(aarFile)
+            }
             artifact(androidSourcesJar)
             artifact(javadocJar)
         }

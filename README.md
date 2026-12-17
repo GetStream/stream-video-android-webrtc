@@ -68,6 +68,10 @@ dependencies {
 - **Repository**: Stream Maven repository (`stream-io-repo.com`, snapshots on `snapshots.stream-io-repo.com`)
 - **Latest Version**: Check the [releases page](https://github.com/GetStream/stream-video-android-webrtc/releases) for the current version
 
+### Audio-only build
+
+`io.getstream:stream-video-webrtc-android-audioonly` is WebRTC built without video, with the same `org.webrtc` classes. It declares the `io.getstream:stream-video-webrtc-android` capability, so Gradle fails with a capability conflict when both artifacts are on one classpath. Use one or the other.
+
 ## Publishing Process
 
 

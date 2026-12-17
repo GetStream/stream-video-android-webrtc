@@ -24,12 +24,13 @@ on:
           - central
         default: streamRepo
       variant:
-        description: "default publishes libwebrtc.aar as stream-video-webrtc-android. repackaged publishes libwebrtc-repackaged.aar as stream-video-webrtc-android-repackaged."
+        description: "default publishes libwebrtc.aar as stream-video-webrtc-android. repackaged publishes libwebrtc-repackaged.aar as stream-video-webrtc-android-repackaged. audio-only publishes libwebrtc-audio-only.aar as stream-video-webrtc-android-audioonly."
         required: false
         type: choice
         options:
           - default
           - repackaged
+          - audio-only
         default: default
       promote_from_upstream_tag:
         description: "Upstream pre-release tag whose repackaged AAR should be published as this stable release. Empty uses the repackaged AAR already attached to this repo."
@@ -141,8 +142,8 @@ jobs:
 
           url = os.environ["WEBRTC_RELEASE_URL"]
           variant = os.environ["VARIANT"]
-          if variant not in ("default", "repackaged"):
-              raise SystemExit("variant must be default or repackaged")
+          if variant not in ("default", "repackaged", "audio-only"):
+              raise SystemExit("variant must be default, repackaged or audio-only")
 
           uri = urlparse(url)
           release_path = "/GetStream/webrtc/releases/tag/"
@@ -198,6 +199,11 @@ jobs:
               artifact_id = "stream-video-webrtc-android-repackaged"
               # Distinct from the stock tag, which is the Maven version itself.
               release_tag = f"{published_version}-repackaged"
+          elif variant == "audio-only":
+              # Same upstream release and version as the stock AAR, so the tag needs a suffix.
+              asset_name = "libwebrtc-audio-only.aar"
+              artifact_id = "stream-video-webrtc-android-audioonly"
+              release_tag = f"{published_version}-audioonly"
           else:
               asset_name = "libwebrtc.aar"
               artifact_id = "stream-video-webrtc-android"
@@ -263,6 +269,8 @@ jobs:
           git add "artifacts/$ASSET_NAME"
           if [ "$VARIANT" = "repackaged" ]; then
             commit_message="Add repackaged WebRTC AAR $VERSION"
+          elif [ "$VARIANT" = "audio-only" ]; then
+            commit_message="Add audio-only WebRTC AAR $VERSION"
           else
             commit_message="Bump version to $VERSION"
           fi
@@ -412,7 +420,9 @@ jobs:
 
   # Writes this release's SBOM from the one GetStream/webrtc published for the AAR.
   # The SBOM never blocks a release: it may fail, and the release job does not use its result.
+  # GetStream/webrtc publishes no SBOM for the audio-only AAR, so there is none to derive from.
   sbom:
+    if: ${{ inputs.variant != 'audio-only' }}
     runs-on: { group: github-public-amd64 }
     needs: publish
     continue-on-error: true
