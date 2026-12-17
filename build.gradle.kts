@@ -18,15 +18,18 @@ private val variantAars = mapOf(
     "default" to "libwebrtc.aar",
     "repackaged" to "libwebrtc-repackaged.aar",
     "audio-only" to "libwebrtc-audio-only.aar",
+    "audio-only-repackaged" to "libwebrtc-audio-only-repackaged.aar",
 )
 require(publishVariant in variantAars) {
     "publishVariant must be one of ${variantAars.keys.joinToString()}"
 }
 val isRepackaged = publishVariant == "repackaged"
 val isAudioOnly = publishVariant == "audio-only"
+val isAudioOnlyRepackaged = publishVariant == "audio-only-repackaged"
 val mavenArtifactId = when (publishVariant) {
     "repackaged" -> "stream-video-webrtc-android-repackaged"
     "audio-only" -> "stream-video-webrtc-android-audioonly"
+    "audio-only-repackaged" -> "stream-video-webrtc-android-audioonly-repackaged"
     else -> "stream-video-webrtc-android"
 }
 val aarFileName = variantAars.getValue(publishVariant)
@@ -82,15 +85,23 @@ if (isSnapshot) {
     version = "${project.version}-SNAPSHOT"
 }
 
-// The audio-only AAR has the same org.webrtc classes as stream-video-webrtc-android, so the two
-// must never be on one classpath. The audio-only module also declares the capability of
-// stream-video-webrtc-android, so Gradle fails with a capability conflict instead of a
-// duplicate-class error at build time. Every stream-video-webrtc-android version has that
-// capability (it is a module's own coordinates), so this also holds for versions published
-// without Gradle module metadata. Only the audio-only variant publishes a .module file.
+// An audio-only AAR has the same classes as the full build in its package, so the two must
+// never be on one classpath: audio-only (org.webrtc) with stream-video-webrtc-android, and
+// audio-only-repackaged (io.getstream.webrtc) with stream-video-webrtc-android-repackaged.
+// Each audio-only module also declares the capability of its full build, so Gradle fails with a
+// capability conflict instead of a duplicate-class error at build time. Every version of the
+// full build has that capability (it is a module's own coordinates), so this also holds for
+// versions published without Gradle module metadata. Builds in different packages can share a
+// classpath. Only the audio-only variants publish a .module file.
 abstract class ComponentFactory @Inject constructor(val factory: SoftwareComponentFactory)
 
-val prebuiltAarComponent = if (isAudioOnly) {
+private val conflictingArtifactId = when {
+    isAudioOnly -> "stream-video-webrtc-android"
+    isAudioOnlyRepackaged -> "stream-video-webrtc-android-repackaged"
+    else -> null
+}
+
+val prebuiltAarComponent = if (conflictingArtifactId != null) {
     val component = objects.newInstance<ComponentFactory>().factory.adhoc("prebuiltAar")
     fun prebuiltAarElements(name: String, usage: String) = configurations.create(name) {
         isCanBeConsumed = true
@@ -107,7 +118,7 @@ val prebuiltAarComponent = if (isAudioOnly) {
                 extension = "aar"
             }
             capability("io.getstream:$mavenArtifactId:${project.version}")
-            capability("io.getstream:stream-video-webrtc-android:${project.version}")
+            capability("io.getstream:$conflictingArtifactId:${project.version}")
         }
     }
     component.addVariantsFromConfiguration(prebuiltAarElements("apiElements", Usage.JAVA_API)) {
@@ -153,6 +164,7 @@ mavenPublishing {
             when {
                 isRepackaged -> "WebRTC Android Repackaged"
                 isAudioOnly -> "WebRTC Android Audio Only"
+                isAudioOnlyRepackaged -> "WebRTC Android Audio Only Repackaged"
                 else -> "WebRTC Android"
             }
         )
@@ -160,6 +172,7 @@ mavenPublishing {
             when {
                 isRepackaged -> "WebRTC library for Android (io.getstream.webrtc)"
                 isAudioOnly -> "Audio-only WebRTC library for Android"
+                isAudioOnlyRepackaged -> "Audio-only WebRTC library for Android (io.getstream.webrtc)"
                 else -> "WebRTC library for Android"
             }
         )
