@@ -24,16 +24,17 @@ on:
           - central
         default: streamRepo
       variant:
-        description: "default publishes libwebrtc.aar as stream-video-webrtc-android. repackaged publishes libwebrtc-repackaged.aar as stream-video-webrtc-android-repackaged. audio-only publishes libwebrtc-audio-only.aar as stream-video-webrtc-android-audioonly."
+        description: "default publishes libwebrtc.aar as stream-video-webrtc-android. repackaged publishes libwebrtc-repackaged.aar as stream-video-webrtc-android-repackaged. audio-only publishes libwebrtc-audio-only.aar as stream-video-webrtc-android-audioonly. audio-only-repackaged publishes libwebrtc-audio-only-repackaged.aar as stream-video-webrtc-android-audioonly-repackaged."
         required: false
         type: choice
         options:
           - default
           - repackaged
           - audio-only
+          - audio-only-repackaged
         default: default
       promote_from_upstream_tag:
-        description: "Upstream pre-release tag whose repackaged AAR should be published as this stable release. Empty uses the repackaged AAR already attached to this repo."
+        description: "Upstream pre-release tag whose repackaged (or audio-only-repackaged) AAR should be published as this stable release. Empty uses the AAR already attached to this repo."
         required: false
         default: ""
 
@@ -118,7 +119,7 @@ jobs:
           import re
           from urllib.parse import unquote, urlparse
 
-          def derive_release_tag(raw_tag, pre_release):
+          def derive_release_tag(raw_tag, pre_release, suffix):
               sanitized = re.sub(r"[^0-9A-Za-z.-]+", "-", raw_tag.removeprefix("v")).strip("-")
               if not sanitized:
                   raise SystemExit("WebRTC release tag could not be converted into a version")
@@ -138,12 +139,12 @@ jobs:
                   version = f"{version}-{prerelease}"
               if pre_release and not version.endswith("-SNAPSHOT"):
                   version = f"{version}-SNAPSHOT"
-              return f"{version}-repackaged"
+              return f"{version}-{suffix}"
 
           url = os.environ["WEBRTC_RELEASE_URL"]
           variant = os.environ["VARIANT"]
-          if variant not in ("default", "repackaged", "audio-only"):
-              raise SystemExit("variant must be default, repackaged or audio-only")
+          if variant not in ("default", "repackaged", "audio-only", "audio-only-repackaged"):
+              raise SystemExit("variant must be default, repackaged, audio-only or audio-only-repackaged")
 
           uri = urlparse(url)
           release_path = "/GetStream/webrtc/releases/tag/"
@@ -204,6 +205,10 @@ jobs:
               asset_name = "libwebrtc-audio-only.aar"
               artifact_id = "stream-video-webrtc-android-audioonly"
               release_tag = f"{published_version}-audioonly"
+          elif variant == "audio-only-repackaged":
+              asset_name = "libwebrtc-audio-only-repackaged.aar"
+              artifact_id = "stream-video-webrtc-android-audioonly-repackaged"
+              release_tag = f"{published_version}-audioonly-repackaged"
           else:
               asset_name = "libwebrtc.aar"
               artifact_id = "stream-video-webrtc-android"
@@ -212,10 +217,13 @@ jobs:
           promote_from = os.environ.get("PROMOTE_FROM", "").strip()
           asset_source = "webrtc"
           download_url = f"https://github.com/GetStream/webrtc/releases/download/{tag}/{asset_name}"
-          if variant == "repackaged":
+          # Repackaged AARs are not on the GetStream/webrtc release: it attaches them to a
+          # release in this repo, tagged release_tag, before it dispatches this workflow.
+          if variant in ("repackaged", "audio-only-repackaged"):
               own_repo = "https://github.com/GetStream/stream-video-android-webrtc/releases/download"
               if promote_from:
-                  source_tag = derive_release_tag(promote_from, pre_release=True)
+                  suffix = "repackaged" if variant == "repackaged" else "audioonly-repackaged"
+                  source_tag = derive_release_tag(promote_from, pre_release=True, suffix=suffix)
                   download_url = f"{own_repo}/{source_tag}/{asset_name}"
                   asset_source = "promote"
               else:
@@ -271,6 +279,8 @@ jobs:
             commit_message="Add repackaged WebRTC AAR $VERSION"
           elif [ "$VARIANT" = "audio-only" ]; then
             commit_message="Add audio-only WebRTC AAR $VERSION"
+          elif [ "$VARIANT" = "audio-only-repackaged" ]; then
+            commit_message="Add audio-only repackaged WebRTC AAR $VERSION"
           else
             commit_message="Bump version to $VERSION"
           fi
@@ -420,9 +430,9 @@ jobs:
 
   # Writes this release's SBOM from the one GetStream/webrtc published for the AAR.
   # The SBOM never blocks a release: it may fail, and the release job does not use its result.
-  # GetStream/webrtc publishes no SBOM for the audio-only AAR, so there is none to derive from.
+  # GetStream/webrtc publishes no SBOM for the audio-only AARs, so there is none to derive from.
   sbom:
-    if: ${{ inputs.variant != 'audio-only' }}
+    if: ${{ inputs.variant != 'audio-only' && inputs.variant != 'audio-only-repackaged' }}
     runs-on: { group: github-public-amd64 }
     needs: publish
     continue-on-error: true

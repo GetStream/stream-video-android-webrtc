@@ -72,6 +72,8 @@ dependencies {
 
 `io.getstream:stream-video-webrtc-android-audioonly` is WebRTC built without video, with the same `org.webrtc` classes. It declares the `io.getstream:stream-video-webrtc-android` capability, so Gradle fails with a capability conflict when both artifacts are on one classpath. Use one or the other.
 
+`io.getstream:stream-video-webrtc-android-audioonly-repackaged` is the same build with `io.getstream.webrtc` classes. It conflicts the same way with `io.getstream:stream-video-webrtc-android-repackaged`, and can sit next to the `org.webrtc` artifacts.
+
 ## Publishing Process
 
 
