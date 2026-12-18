@@ -24,17 +24,18 @@ on:
           - central
         default: streamRepo
       variant:
-        description: "default publishes libwebrtc.aar as stream-video-webrtc-android. repackaged publishes libwebrtc-repackaged.aar as stream-video-webrtc-android-repackaged. audio-only publishes libwebrtc-audio-only.aar as stream-video-webrtc-android-audioonly. audio-only-repackaged publishes libwebrtc-repackaged-audio-only.aar as stream-video-webrtc-android-audioonly-repackaged."
+        description: "all publishes every AAR the upstream release has, in one GitHub release. default publishes libwebrtc.aar as stream-video-webrtc-android. repackaged publishes libwebrtc-repackaged.aar as stream-video-webrtc-android-repackaged. audio-only publishes libwebrtc-audio-only.aar as stream-video-webrtc-android-audioonly. audio-only-repackaged publishes libwebrtc-repackaged-audio-only.aar as stream-video-webrtc-android-audioonly-repackaged."
         required: false
         type: choice
         options:
+          - all
           - default
           - repackaged
           - audio-only
           - audio-only-repackaged
-        default: default
+        default: all
       promote_from_upstream_tag:
-        description: "Upstream pre-release tag whose repackaged (or audio-only-repackaged) AAR should be published as this stable release. Empty uses the AAR already attached to this repo."
+        description: "Upstream pre-release tag whose repackaged (or audio-only-repackaged) AAR should be published as this stable release. Empty uses the AAR already attached to this repo. Not for all."
         required: false
         default: ""
 
@@ -85,8 +86,9 @@ jobs:
       published_version: ${{ steps.resolve_webrtc_release.outputs.published_version }}
       tag: ${{ steps.resolve_webrtc_release.outputs.tag }}
       sha: ${{ steps.commit_aar.outputs.sha }}
-      artifact_id: ${{ steps.resolve_webrtc_release.outputs.artifact_id }}
-      asset_name: ${{ steps.resolve_webrtc_release.outputs.asset_name }}
+      artifact_ids: ${{ steps.resolve_webrtc_release.outputs.artifact_ids }}
+      publications: ${{ steps.resolve_webrtc_release.outputs.publications }}
+      has_sbom: ${{ steps.resolve_webrtc_release.outputs.has_sbom }}
       release_tag: ${{ steps.resolve_webrtc_release.outputs.release_tag }}
       asset_source: ${{ steps.resolve_webrtc_release.outputs.asset_source }}
 
@@ -105,7 +107,7 @@ jobs:
           distribution: "temurin"
 
       # Validate the upstream release URL, extract its tag, sanitize it into the base version,
-      # derive the published version, and build the libwebrtc.aar download URL from the upstream tag.
+      # derive the published version, and list the AARs to publish with their download URLs.
       - name: Resolve WebRTC release
         id: resolve_webrtc_release
         env:
@@ -113,11 +115,60 @@ jobs:
           PRE_RELEASE: ${{ inputs.pre_release }}
           VARIANT: ${{ inputs.variant }}
           PROMOTE_FROM: ${{ inputs.promote_from_upstream_tag }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 <<'PY'
+          import json
           import os
           import re
-          from urllib.parse import unquote, urlparse
+          import urllib.error
+          import urllib.request
+          from urllib.parse import quote, unquote, urlparse
+
+          # variant: (upstream file, Maven artifact ID, upstream SBOM or "" when there is none)
+          VARIANTS = {
+              "default": ("libwebrtc.aar", "stream-video-webrtc-android", "webrtc-android.cdx.json"),
+              "repackaged": (
+                  "libwebrtc-repackaged.aar",
+                  "stream-video-webrtc-android-repackaged",
+                  "webrtc-android-repackaged.cdx.json",
+              ),
+              "audio-only": ("libwebrtc-audio-only.aar", "stream-video-webrtc-android-audioonly", ""),
+              "audio-only-repackaged": (
+                  "libwebrtc-repackaged-audio-only.aar",
+                  "stream-video-webrtc-android-audioonly-repackaged",
+                  "",
+              ),
+          }
+
+          def upstream_assets(tag):
+              request = urllib.request.Request(
+                  f"https://api.github.com/repos/GetStream/webrtc/releases/tags/{quote(tag, safe='')}",
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return {asset["name"] for asset in json.load(response)["assets"]}
+
+          # A release version cannot be published twice, so a second run for one tag takes
+          # only what the first left out. An answer other than found or missing stops the run.
+          def is_published(artifact_id, version):
+              path = f"io/getstream/{artifact_id}/{version}/{artifact_id}-{version}.pom"
+              for repository in ("https://stream-io-repo.com", "https://repo1.maven.org/maven2"):
+                  request = urllib.request.Request(
+                      f"{repository}/{path}",
+                      method="HEAD",
+                      headers={"User-Agent": "stream-video-android-webrtc-publish"},
+                  )
+                  try:
+                      with urllib.request.urlopen(request, timeout=30):
+                          return True
+                  except urllib.error.HTTPError as error:
+                      if error.code != 404:
+                          raise
+              return False
 
           def derive_release_tag(raw_tag, pre_release, suffix):
               sanitized = re.sub(r"[^0-9A-Za-z.-]+", "-", raw_tag.removeprefix("v")).strip("-")
@@ -143,8 +194,8 @@ jobs:
 
           url = os.environ["WEBRTC_RELEASE_URL"]
           variant = os.environ["VARIANT"]
-          if variant not in ("default", "repackaged", "audio-only", "audio-only-repackaged"):
-              raise SystemExit("variant must be default, repackaged, audio-only or audio-only-repackaged")
+          if variant != "all" and variant not in VARIANTS:
+              raise SystemExit("variant must be all, default, repackaged, audio-only or audio-only-repackaged")
 
           uri = urlparse(url)
           release_path = "/GetStream/webrtc/releases/tag/"
@@ -195,53 +246,79 @@ jobs:
           if os.environ["PRE_RELEASE"].lower() == "true" and not published_version.endswith("-SNAPSHOT"):
               published_version = f"{published_version}-SNAPSHOT"
 
-          if variant == "repackaged":
-              asset_name = "libwebrtc-repackaged.aar"
-              artifact_id = "stream-video-webrtc-android-repackaged"
-              # Distinct from the stock tag, which is the Maven version itself.
-              release_tag = f"{published_version}-repackaged"
-          elif variant == "audio-only":
-              # Same upstream release and version as the stock AAR, so the tag needs a suffix.
-              asset_name = "libwebrtc-audio-only.aar"
-              artifact_id = "stream-video-webrtc-android-audioonly"
-              release_tag = f"{published_version}-audioonly"
-          elif variant == "audio-only-repackaged":
-              asset_name = "libwebrtc-repackaged-audio-only.aar"
-              artifact_id = "stream-video-webrtc-android-audioonly-repackaged"
-              release_tag = f"{published_version}-audioonly-repackaged"
-          else:
-              asset_name = "libwebrtc.aar"
-              artifact_id = "stream-video-webrtc-android"
-              release_tag = published_version
+          # The stock tag is the Maven version itself. A single other variant gets a suffix,
+          # so its release can sit beside the stock one. all puts every AAR in the stock release.
+          release_tag = {
+              "repackaged": f"{published_version}-repackaged",
+              "audio-only": f"{published_version}-audioonly",
+              "audio-only-repackaged": f"{published_version}-audioonly-repackaged",
+          }.get(variant, published_version)
 
           promote_from = os.environ.get("PROMOTE_FROM", "").strip()
           asset_source = "webrtc"
-          download_url = f"https://github.com/GetStream/webrtc/releases/download/{tag}/{asset_name}"
-          # Repackaged AARs are not on the GetStream/webrtc release: it attaches them to a
-          # release in this repo, tagged release_tag, before it dispatches this workflow.
-          if variant in ("repackaged", "audio-only-repackaged"):
-              own_repo = "https://github.com/GetStream/stream-video-android-webrtc/releases/download"
+          upstream_download = f"https://github.com/GetStream/webrtc/releases/download/{tag}"
+          publications = []
+          if variant == "all":
               if promote_from:
-                  suffix = "repackaged" if variant == "repackaged" else "audioonly-repackaged"
-                  source_tag = derive_release_tag(promote_from, pre_release=True, suffix=suffix)
-                  download_url = f"{own_repo}/{source_tag}/{asset_name}"
-                  asset_source = "promote"
-              else:
-                  download_url = f"{own_repo}/{release_tag}/{asset_name}"
-                  asset_source = "incoming"
+                  raise SystemExit("promote_from_upstream_tag does not apply to the all variant")
+              attached = upstream_assets(tag)
+              for name, (asset_name, artifact_id, upstream_sbom) in VARIANTS.items():
+                  if asset_name not in attached:
+                      print(f"{name}: the upstream release has no {asset_name}, skipped")
+                  elif not published_version.endswith("-SNAPSHOT") and is_published(artifact_id, published_version):
+                      print(f"{name}: {artifact_id} {published_version} is already published, skipped")
+                  else:
+                      publications.append((name, asset_name, artifact_id, f"{upstream_download}/{asset_name}", upstream_sbom))
+              if not publications:
+                  raise SystemExit(f"Nothing to publish from the upstream release {tag}")
+          else:
+              asset_name, artifact_id, upstream_sbom = VARIANTS[variant]
+              # An all run may have published this version already, under the stock tag.
+              if not published_version.endswith("-SNAPSHOT") and is_published(artifact_id, published_version):
+                  raise SystemExit(f"{artifact_id} {published_version} is already published")
+              download_url = f"{upstream_download}/{asset_name}"
+              # A single repackaged variant takes its AAR from a release in this repo, tagged
+              # release_tag, which GetStream/webrtc creates before it dispatches this workflow.
+              if variant in ("repackaged", "audio-only-repackaged"):
+                  own_repo = "https://github.com/GetStream/stream-video-android-webrtc/releases/download"
+                  if promote_from:
+                      suffix = "repackaged" if variant == "repackaged" else "audioonly-repackaged"
+                      source_tag = derive_release_tag(promote_from, pre_release=True, suffix=suffix)
+                      download_url = f"{own_repo}/{source_tag}/{asset_name}"
+                      asset_source = "promote"
+                  else:
+                      download_url = f"{own_repo}/{release_tag}/{asset_name}"
+                      asset_source = "incoming"
+              publications.append((variant, asset_name, artifact_id, download_url, upstream_sbom))
+
+          # One line per AAR for the steps of this job, the same list as JSON for the other jobs.
+          publications_file = os.path.join(os.environ["RUNNER_TEMP"], "publications.tsv")
+          with open(publications_file, "w", encoding="utf-8") as listing:
+              for name, asset_name, artifact_id, download_url, _ in publications:
+                  listing.write(f"{name}\t{asset_name}\t{artifact_id}\t{download_url}\n")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"PUBLICATIONS={publications_file}\n")
+          publications_json = json.dumps(
+              [
+                  {"variant": name, "asset_name": asset_name, "artifact_id": artifact_id, "upstream_sbom": upstream_sbom}
+                  for name, asset_name, artifact_id, _, upstream_sbom in publications
+              ]
+          )
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
               output.write(f"tag={tag}\n")
               output.write(f"version={version}\n")
               output.write(f"published_version={published_version}\n")
-              output.write(f"download_url={download_url}\n")
-              output.write(f"asset_name={asset_name}\n")
-              output.write(f"artifact_id={artifact_id}\n")
+              output.write(f"publications={publications_json}\n")
+              output.write(f"artifact_ids={', '.join(artifact_id for _, _, artifact_id, _, _ in publications)}\n")
+              output.write(f"has_sbom={str(any(sbom for *_, sbom in publications)).lower()}\n")
               output.write(f"release_tag={release_tag}\n")
               output.write(f"asset_source={asset_source}\n")
           PY
 
       # Fail before downloading or publishing if this published version has already been tagged.
+      # all may run again for one tag: the resolve step left out what is already published.
       - name: Check release tag does not exist
+        if: ${{ inputs.variant != 'all' }}
         env:
           RELEASE_TAG: ${{ steps.resolve_webrtc_release.outputs.release_tag }}
           ASSET_SOURCE: ${{ steps.resolve_webrtc_release.outputs.asset_source }}
@@ -258,24 +335,27 @@ jobs:
             exit 1
           fi
 
-      # Download the upstream Android WebRTC artifact into the local artifacts folder.
+      # Download the upstream Android WebRTC artifacts into the local artifacts folder.
       - name: Download AAR artifact
         run: |
           mkdir -p artifacts
-          curl --fail --location --show-error \
-            --output "artifacts/${{ steps.resolve_webrtc_release.outputs.asset_name }}" \
-            "${{ steps.resolve_webrtc_release.outputs.download_url }}"
+          while IFS=$'\t' read -r _ asset_name _ download_url; do
+            curl --fail --location --show-error --output "artifacts/$asset_name" "$download_url"
+          done < "$PUBLICATIONS"
 
-      # Persist the downloaded AAR in this repository before running the Maven publication.
+      # Persist the downloaded AARs in this repository before running the Maven publication.
       - name: Commit AAR artifact
         id: commit_aar
         env:
           VERSION: ${{ steps.resolve_webrtc_release.outputs.published_version }}
-          ASSET_NAME: ${{ steps.resolve_webrtc_release.outputs.asset_name }}
           VARIANT: ${{ inputs.variant }}
         run: |
-          git add "artifacts/$ASSET_NAME"
-          if [ "$VARIANT" = "repackaged" ]; then
+          while IFS=$'\t' read -r _ asset_name _ _; do
+            git add "artifacts/$asset_name"
+          done < "$PUBLICATIONS"
+          if [ "$VARIANT" = "all" ]; then
+            commit_message="Add WebRTC AARs $VERSION"
+          elif [ "$VARIANT" = "repackaged" ]; then
             commit_message="Add repackaged WebRTC AAR $VERSION"
           elif [ "$VARIANT" = "audio-only" ]; then
             commit_message="Add audio-only WebRTC AAR $VERSION"
@@ -296,15 +376,16 @@ jobs:
           git push origin "HEAD:${GITHUB_REF_NAME}"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      # Confirm the expected AAR exists before invoking Gradle publishing tasks.
+      # Confirm the expected AARs exist before invoking Gradle publishing tasks.
       - name: Verify AAR artifact
         run: |
-          asset_name="${{ steps.resolve_webrtc_release.outputs.asset_name }}"
-          if [ ! -f "./artifacts/$asset_name" ]; then
-            echo "Error: $asset_name not found in artifacts directory"
-            exit 1
-          fi
-          echo "AAR artifact found: $(ls -la "./artifacts/$asset_name")"
+          while IFS=$'\t' read -r _ asset_name _ _; do
+            if [ ! -f "./artifacts/$asset_name" ]; then
+              echo "Error: $asset_name not found in artifacts directory"
+              exit 1
+            fi
+            echo "AAR artifact found: $(ls -la "./artifacts/$asset_name")"
+          done < "$PUBLICATIONS"
 
       # Export the sanitized version and snapshot flag for the remaining shell steps.
       - name: Set version and snapshot variables
@@ -322,8 +403,6 @@ jobs:
           echo "ORG_GRADLE_PROJECT_SNAPSHOT=$SNAPSHOT" >> $GITHUB_ENV
           # An env var rather than -P, so a value with a space cannot split into a second argument.
           echo "ORG_GRADLE_PROJECT_streamPublishTargets=$PUBLISH_TARGETS" >> "$GITHUB_ENV"
-          echo "ORG_GRADLE_PROJECT_publishVariant=${{ inputs.variant }}" >> $GITHUB_ENV
-          echo "ARTIFACT_ID=${{ steps.resolve_webrtc_release.outputs.artifact_id }}" >> $GITHUB_ENV
           echo "RELEASE_TAG=${{ steps.resolve_webrtc_release.outputs.release_tag }}" >> $GITHUB_ENV
 
           echo "Configured environment variables:"
@@ -341,12 +420,17 @@ jobs:
           echo "Snapshot mode: $SNAPSHOT"
 
       # Show the exact artifacts and coordinates Gradle is about to publish.
+      # The build publishes one variant per invocation, so each AAR gets its own.
+      # Gradle reads its standard input, which in the loop is the list: without the
+      # redirect the first invocation takes the remaining lines and the loop ends after it.
       - name: Print artifacts to be published
         run: |
           echo "Artifacts to be published:"
-          ./gradlew printAllArtifacts
+          while IFS=$'\t' read -r variant _ _ _; do
+            ORG_GRADLE_PROJECT_publishVariant="$variant" ./gradlew printAllArtifacts < /dev/null
+          done < "$PUBLICATIONS"
 
-      # Publish the committed AAR and generated companion artifacts to every selected target:
+      # Publish the committed AARs and generated companion artifacts to every selected target:
       # Maven Central directly, and/or a staged tree for the Stream repository upload job.
       - name: Publish
         env:
@@ -360,43 +444,44 @@ jobs:
           echo "Version: $published_version"
           echo "Snapshot: $SNAPSHOT"
 
-          ./gradlew publish
+          # The redirect keeps Gradle from reading the rest of the list, as above.
+          while IFS=$'\t' read -r variant _ _ _; do
+            ORG_GRADLE_PROJECT_publishVariant="$variant" ./gradlew publish < /dev/null
+          done < "$PUBLICATIONS"
 
-      # Give Maven Central a chance to serve the published artifact before tagging the release.
+      # Give Maven Central a chance to serve the published artifacts before tagging the release.
       - name: Wait for Maven artifact availability
         if: ${{ contains(inputs.publish-targets, 'central') }}
         run: |
           GROUP_PATH="io/getstream"
-          ARTIFACT_ID="${ARTIFACT_ID}"
           TIMEOUT_SECONDS=600
           INTERVAL_SECONDS=30
           DEADLINE=$((SECONDS + TIMEOUT_SECONDS))
 
-          if [ "$SNAPSHOT" == "true" ]; then
-            MAVEN_URL="https://central.sonatype.com/repository/maven-snapshots/$GROUP_PATH/$ARTIFACT_ID/$published_version/maven-metadata.xml"
-            echo "Waiting for snapshot metadata: $MAVEN_URL"
-          else
-            MAVEN_URL="https://repo1.maven.org/maven2/$GROUP_PATH/$ARTIFACT_ID/$published_version/$ARTIFACT_ID-$published_version.aar"
-            echo "Waiting for release artifact: $MAVEN_URL"
-          fi
-
-          while [ "$SECONDS" -lt "$DEADLINE" ]; do
+          is_available() {
             if [ "$SNAPSHOT" == "true" ]; then
-              if curl --fail --silent --show-error "$MAVEN_URL" | grep -q "<extension>aar</extension>"; then
-                echo "Maven snapshot artifact is available."
+              curl --fail --silent --show-error \
+                "https://central.sonatype.com/repository/maven-snapshots/$GROUP_PATH/$1/$published_version/maven-metadata.xml" \
+                | grep -q "<extension>aar</extension>"
+            else
+              curl --fail --silent --show-error --head \
+                "https://repo1.maven.org/maven2/$GROUP_PATH/$1/$published_version/$1-$published_version.aar" >/dev/null
+            fi
+          }
+
+          while IFS=$'\t' read -r _ _ artifact_id _; do
+            echo "Waiting for $artifact_id $published_version"
+            until is_available "$artifact_id"; do
+              if [ "$SECONDS" -ge "$DEADLINE" ]; then
+                echo "::warning::Timed out after $TIMEOUT_SECONDS seconds waiting for Maven artifact availability."
+                echo "Continuing because Maven Central sync can occasionally take longer."
                 exit 0
               fi
-            elif curl --fail --silent --show-error --head "$MAVEN_URL" >/dev/null; then
-              echo "Maven release artifact is available."
-              exit 0
-            fi
-
-            echo "Artifact is not available yet. Retrying in $INTERVAL_SECONDS seconds..."
-            sleep "$INTERVAL_SECONDS"
-          done
-
-          echo "::warning::Timed out after $TIMEOUT_SECONDS seconds waiting for Maven artifact availability."
-          echo "Continuing because Maven Central sync can occasionally take longer."
+              echo "Artifact is not available yet. Retrying in $INTERVAL_SECONDS seconds..."
+              sleep "$INTERVAL_SECONDS"
+            done
+            echo "$artifact_id is available."
+          done < "$PUBLICATIONS"
 
       # Handed to a job that has never seen the signing key -- the reason Gradle stages to a
       # directory instead of writing to the bucket itself.
@@ -428,11 +513,11 @@ jobs:
                   - type: "mrkdwn"
                     text: "<${{ inputs.webrtc_release_url }}|Upstream release> · <${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}|View run>"
 
-  # Writes this release's SBOM from the one GetStream/webrtc published for the AAR.
+  # Writes this release's SBOMs from the ones GetStream/webrtc published for the AARs.
   # The SBOM never blocks a release: it may fail, and the release job does not use its result.
   # GetStream/webrtc publishes no SBOM for the audio-only AARs, so there is none to derive from.
   sbom:
-    if: ${{ inputs.variant != 'audio-only' && inputs.variant != 'audio-only-repackaged' }}
+    if: ${{ needs.publish.outputs.has_sbom == 'true' }}
     runs-on: { group: github-public-amd64 }
     needs: publish
     continue-on-error: true
@@ -441,25 +526,36 @@ jobs:
       contents: read
     outputs:
       written: ${{ steps.sbom.outputs.written }}
+    env:
+      PUBLICATIONS: ${{ needs.publish.outputs.publications }}
     steps:
-      # The script runs from the dispatched commit. Only the AAR is taken from the commit
+      # The script runs from the dispatched commit. Only the AARs are taken from the commit
       # that the publish job pushed, so no code from another ref runs in this job.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # One line per AAR that has an upstream SBOM: file, artifact ID, upstream SBOM.
+      - name: List the AARs with an upstream SBOM
+        run: |
+          set -euo pipefail
+          jq -r '.[] | select(.upstream_sbom != "") | [.asset_name, .artifact_id, .upstream_sbom] | @tsv' \
+            <<<"$PUBLICATIONS" > "$RUNNER_TEMP/sboms.tsv"
+          test -s "$RUNNER_TEMP/sboms.tsv"
+
       - name: Take the AAR from the published commit
         env:
           GH_TOKEN: ${{ github.token }}
           PUBLISHED_SHA: ${{ needs.publish.outputs.sha }}
-          ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          gh api -H "Accept: application/vnd.github.raw" \
-            "repos/$GITHUB_REPOSITORY/contents/artifacts/$ASSET_NAME?ref=$PUBLISHED_SHA" > "artifacts/$ASSET_NAME"
-          test -s "artifacts/$ASSET_NAME"
+          while IFS=$'\t' read -r asset_name _ _; do
+            gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$GITHUB_REPOSITORY/contents/artifacts/$asset_name?ref=$PUBLISHED_SHA" > "artifacts/$asset_name"
+            test -s "artifacts/$asset_name"
+          done < "$RUNNER_TEMP/sboms.tsv"
 
       # The SBOM records the AAR's SHA-256, so the check below also proves that the
       # committed AAR is the one GetStream/webrtc's release workflow built.
@@ -467,39 +563,34 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
-          ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
         run: |
           set -euo pipefail
-          if [ "$ASSET_NAME" = "libwebrtc-repackaged.aar" ]; then
-            upstream_sbom=webrtc-android-repackaged.cdx.json
-          else
-            upstream_sbom=webrtc-android.cdx.json
-          fi
-          gh release download "$UPSTREAM_TAG" --repo GetStream/webrtc --dir upstream --pattern "$upstream_sbom"
-          gh attestation verify "upstream/$upstream_sbom" --repo GetStream/webrtc
-          echo "UPSTREAM_SBOM=$upstream_sbom" >> "$GITHUB_ENV"
+          while IFS=$'\t' read -r _ _ upstream_sbom; do
+            gh release download "$UPSTREAM_TAG" --repo GetStream/webrtc --dir upstream --pattern "$upstream_sbom"
+            gh attestation verify "upstream/$upstream_sbom" --repo GetStream/webrtc
+          done < "$RUNNER_TEMP/sboms.tsv"
 
       - name: Write the SBOM
         id: sbom
         env:
           UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
-          ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
-          ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
           VERSION: ${{ needs.publish.outputs.published_version }}
           REPOSITORY: ${{ github.server_url }}/${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p sbom
-          python3 .github/scripts/sbom.py \
-            --upstream "upstream/$UPSTREAM_SBOM" \
-            --upstream-file "artifacts/$ASSET_NAME" \
-            --upstream-url "https://github.com/GetStream/webrtc/releases/download/$UPSTREAM_TAG/$UPSTREAM_SBOM" \
-            --name "io.getstream:$ARTIFACT_ID" \
-            --version "$VERSION" \
-            --purl "pkg:maven/io.getstream/$ARTIFACT_ID@$VERSION?type=aar" \
-            --repository "$REPOSITORY" \
-            --file "artifacts/$ASSET_NAME" \
-            --output "sbom/$ARTIFACT_ID.cdx.json"
+          while IFS=$'\t' read -r asset_name artifact_id upstream_sbom; do
+            python3 .github/scripts/sbom.py \
+              --upstream "upstream/$upstream_sbom" \
+              --upstream-file "artifacts/$asset_name" \
+              --upstream-url "https://github.com/GetStream/webrtc/releases/download/$UPSTREAM_TAG/$upstream_sbom" \
+              --name "io.getstream:$artifact_id" \
+              --version "$VERSION" \
+              --purl "pkg:maven/io.getstream/$artifact_id@$VERSION?type=aar" \
+              --repository "$REPOSITORY" \
+              --file "artifacts/$asset_name" \
+              --output "sbom/$artifact_id.cdx.json"
+          done < "$RUNNER_TEMP/sboms.tsv"
           echo "written=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -569,8 +660,9 @@ jobs:
       UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
       PRE_RELEASE: ${{ inputs.pre_release }}
       TARGETS: ${{ inputs.publish-targets }}
-      ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
-      ASSET_NAME: ${{ needs.publish.outputs.asset_name }}
+      VARIANT: ${{ inputs.variant }}
+      PUBLICATIONS: ${{ needs.publish.outputs.publications }}
+      ARTIFACT_IDS: ${{ needs.publish.outputs.artifact_ids }}
       RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
       ASSET_SOURCE: ${{ needs.publish.outputs.asset_source }}
     steps:
@@ -579,7 +671,7 @@ jobs:
         with:
           ref: ${{ needs.publish.outputs.sha }}
 
-      # Publish a GitHub release for the committed AAR. The release tag is created as part of this step.
+      # Publish a GitHub release for the committed AARs. The release tag is created as part of this step.
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -589,12 +681,35 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
+          assets=()
+          coordinates=()
+          while IFS=$'\t' read -r asset_name artifact_id; do
+            assets+=("artifacts/$asset_name")
+            coordinates+=("Maven coordinate: \`io.getstream:${artifact_id}:${VERSION}\`")
+          done < <(jq -r '.[] | [.asset_name, .artifact_id] | @tsv' <<<"$PUBLICATIONS")
+
+          # all on a release that is already there: an earlier run published part of this
+          # version. Add this run's AARs and coordinates to it, and keep the notes it has.
+          # A snapshot, or this job run again, brings AARs and coordinates the release
+          # already has: the AARs replace the old ones and the coordinates are not repeated.
+          if [ "$VARIANT" == "all" ] && gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release view "$RELEASE_TAG" --json body --jq '.body' > notes.md
+            for coordinate in "${coordinates[@]}"; do
+              if ! grep -qF "$coordinate" notes.md; then
+                printf '\n%s\n' "$coordinate" >> notes.md
+              fi
+            done
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+            gh release edit "$RELEASE_TAG" --notes-file notes.md
+            exit 0
+          fi
+
           : > notes.md
           # Customers need one line of setup to see a version that is not on Central.
           if [ "$TARGETS" == "streamRepo" ]; then
             cat > notes.md <<EOF
           > [!IMPORTANT]
-          > **\`$ARTIFACT_ID:$VERSION\` is published to the Stream Maven repository, not Maven Central.**
+          > **\`$ARTIFACT_IDS\` \`$VERSION\` is published to the Stream Maven repository, not Maven Central.**
           >
           > \`\`\`kotlin
           > // settings.gradle.kts
@@ -609,9 +724,9 @@ jobs:
 
           EOF
           fi
-          printf '%s\n\n%s\n' \
-            "Built from upstream [GetStream/webrtc@${UPSTREAM_TAG}](https://github.com/GetStream/webrtc/releases/tag/${UPSTREAM_TAG})." \
-            "Maven coordinate: \`io.getstream:${ARTIFACT_ID}:${VERSION}\`" >> notes.md
+          printf '%s\n' \
+            "Built from upstream [GetStream/webrtc@${UPSTREAM_TAG}](https://github.com/GetStream/webrtc/releases/tag/${UPSTREAM_TAG})." >> notes.md
+          printf '\n%s\n' "${coordinates[@]}" >> notes.md
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             if [ "$ASSET_SOURCE" != "incoming" ]; then
@@ -626,7 +741,7 @@ jobs:
               $PRERELEASE_FLAG
           else
             gh release create "$RELEASE_TAG" \
-              "artifacts/$ASSET_NAME" \
+              "${assets[@]}" \
               --title "$RELEASE_TAG" \
               --target "${{ needs.publish.outputs.sha }}" \
               --notes-file notes.md \
@@ -636,13 +751,15 @@ jobs:
       - name: Verify publication
         run: |
           echo "Publication completed successfully!"
-          echo "Published artifact: io.getstream:$ARTIFACT_ID:$VERSION"
+          echo "Published artifacts: io.getstream:{$ARTIFACT_IDS}:$VERSION"
           echo "Targets: $TARGETS"
           if [[ "$TARGETS" == *streamRepo* ]]; then
             echo "Stream repository: https://browse.stream-io-repo.com/"
           fi
           if [[ "$TARGETS" == *central* ]]; then
-            echo "Maven Central: https://central.sonatype.com/artifact/io.getstream/$ARTIFACT_ID/$VERSION"
+            jq -r --arg version "$VERSION" \
+              '.[] | "Maven Central: https://central.sonatype.com/artifact/io.getstream/\(.artifact_id)/\($version)"' \
+              <<<"$PUBLICATIONS"
           fi
 
       - name: Notify Slack on publish success
@@ -653,12 +770,12 @@ jobs:
           webhook-type: incoming-webhook
           errors: true
           payload: |
-            text: ":android: Released ${{ needs.publish.outputs.artifact_id }} ${{ needs.publish.outputs.published_version }} for ${{ github.repository }}"
+            text: ":android: Released ${{ needs.publish.outputs.artifact_ids }} ${{ needs.publish.outputs.published_version }} for ${{ github.repository }}"
             blocks:
               - type: "section"
                 text:
                   type: "mrkdwn"
-                  text: ":rocket: *Released `${{ needs.publish.outputs.artifact_id }}:${{ needs.publish.outputs.published_version }}`* for `${{ github.repository }}` to `${{ inputs.publish-targets }}`"
+                  text: ":rocket: *Released `${{ needs.publish.outputs.artifact_ids }}` `${{ needs.publish.outputs.published_version }}`* for `${{ github.repository }}` to `${{ inputs.publish-targets }}`"
               - type: "context"
                 elements:
                   - type: "mrkdwn"
@@ -702,5 +819,5 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.publish.outputs.release_tag }}
-          ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
-        run: gh release upload "$RELEASE_TAG" "sbom/$ARTIFACT_ID.cdx.json" --repo "$GITHUB_REPOSITORY"
+        # --clobber: a snapshot published again has its SBOM on the release already.
+        run: gh release upload "$RELEASE_TAG" sbom/*.cdx.json --clobber --repo "$GITHUB_REPOSITORY"
