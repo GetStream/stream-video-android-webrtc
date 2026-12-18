@@ -602,10 +602,16 @@ jobs:
 
   # Separate job: secrets are injected per job, so this one holds the R2 credential and never the
   # signing key, and the publish job holds the signing key and never the R2 credential.
+  # One artifact per upload, one after the other: the Stream repository verifies the signatures
+  # of an upload in one pass, and the AARs of all variants together are too much for it.
   upload:
     needs: publish
     if: ${{ contains(inputs.publish-targets, 'streamRepo') }}
     runs-on: { group: github-public-amd64 }
+    strategy:
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.publish.outputs.publications) }}
     permissions:
       contents: read
     steps:
@@ -615,10 +621,20 @@ jobs:
           name: stream-repo-staged
           path: build/staged-repo
 
+      - name: Keep this artifact only
+        env:
+          ARTIFACT_ID: ${{ matrix.artifact_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/staged-artifact/io/getstream
+          mv "build/staged-repo/io/getstream/$ARTIFACT_ID" build/staged-artifact/io/getstream/
+
       - name: Publish to the Stream repository
         uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@4d7654217ac735fff9a30822f0e6c0f510d629b5 # v1.9.0
         with:
-          staged-directory: build/staged-repo
+          staged-directory: build/staged-artifact
+          # Its own id: the uploads of one workflow run must not share one.
+          run-id: gh-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.variant }}
           channel: ${{ inputs.pre_release && 'snapshots' || 'releases' }}
           endpoint: ${{ secrets.STREAM_REPO_ENDPOINT }}
           bucket: ${{ secrets.STREAM_REPO_BUCKET }}
