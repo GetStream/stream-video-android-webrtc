@@ -18,7 +18,7 @@ private val variantAars = mapOf(
     "default" to "libwebrtc.aar",
     "repackaged" to "libwebrtc-repackaged.aar",
     "audio-only" to "libwebrtc-audio-only.aar",
-    "audio-only-repackaged" to "libwebrtc-audio-only-repackaged.aar",
+    "audio-only-repackaged" to "libwebrtc-repackaged-audio-only.aar",
 )
 require(publishVariant in variantAars) {
     "publishVariant must be one of ${variantAars.keys.joinToString()}"
