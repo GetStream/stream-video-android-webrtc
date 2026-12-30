@@ -11,8 +11,25 @@ from prepare_aar import ZIP_READ_ERRORS, file_sha256, verify_derived
 def verify(upstream, prepared, namespace, sbom=None):
     if sbom:
         with open(sbom, encoding='utf-8') as source:
-            component = json.load(source)['metadata']['component']
-        recorded = {item['alg']: item['content'] for item in component.get('hashes', [])}.get('SHA-256')
+            document = json.load(source)
+        if not isinstance(document, dict):
+            raise ValueError('Invalid upstream SBOM: document is not an object')
+        metadata = document.get('metadata')
+        if not isinstance(metadata, dict):
+            raise ValueError('Invalid upstream SBOM: metadata is not an object')
+        component = metadata.get('component')
+        if not isinstance(component, dict):
+            raise ValueError('Invalid upstream SBOM: metadata.component is not an object')
+        hashes = component.get('hashes', [])
+        if not isinstance(hashes, list):
+            raise ValueError('Invalid upstream SBOM: component.hashes is not an array')
+        recorded = {}
+        for item in hashes:
+            if not isinstance(item, dict) or not isinstance(item.get('alg'), str) \
+                    or not isinstance(item.get('content'), str):
+                raise ValueError('Invalid upstream SBOM: each hash requires string alg and content')
+            recorded[item['alg']] = item['content']
+        recorded = recorded.get('SHA-256')
         actual = file_sha256(upstream)
         if recorded != actual:
             raise ValueError('Upstream SBOM SHA-256 mismatch: expected ' + str(recorded) + ', actual ' + actual)

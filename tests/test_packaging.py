@@ -273,8 +273,8 @@ class PackagingTest(unittest.TestCase):
                         self.fail('Accepted unsupported ZIP metadata')
             self.assert_malformed_aar_cli_errors(source, message)
 
+    @unittest.skipIf(pack.lzma is None, 'Optional LZMA codec unavailable')
     def test_corrupt_lzma_member_fails_clearly(self):
-        import lzma
         import struct
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_LZMA) as archive:
@@ -285,7 +285,7 @@ class PackagingTest(unittest.TestCase):
         blob[offset + 4] = 255  # Invalid LZMA filter properties, before compressed data.
         source = self.work/'corrupt-lzma.aar'; source.write_bytes(blob)
         with zipfile.ZipFile(source) as archive:
-            with self.assertRaises(lzma.LZMAError):
+            with self.assertRaises(pack.lzma.LZMAError):
                 archive.read('classes.jar')
         self.assert_malformed_aar_cli_errors(source)
 
@@ -305,9 +305,11 @@ class PackagingTest(unittest.TestCase):
         import runpy
         import sys
         import zlib
-        import lzma
         source = self.aar()
-        for error_type in [zlib.error, lzma.LZMAError, RuntimeError, NotImplementedError, EOFError]:
+        error_types = [zlib.error, RuntimeError, NotImplementedError, EOFError]
+        if pack.lzma is not None:
+            error_types.append(pack.lzma.LZMAError)
+        for error_type in error_types:
             for tool, extra, prefix in [('prepare_aar.py', ['--inspect'], 'Playback processor packaging failed:'),
                     ('verify_upstream.py', ['--upstream', str(source)], 'Upstream verification failed:')]:
                 with self.subTest(error=error_type.__name__, tool=tool):
@@ -338,6 +340,24 @@ runpy.run_path(sys.argv[0], run_name='__main__')
                     str(ROOT/'tools'/tool), '--input', str(source), '--namespace', 'org.webrtc', *extra],
                     capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_malformed_sbom_shapes_report_verification_errors(self):
+        source = self.aar(api='legacy'); sbom = self.work/'malformed-sbom.json'
+        invalid_components = [None, [], 'component', 42]
+        malformed = [None, [], 'document', {'metadata': None}, {'metadata': []}]
+        malformed += [{'metadata': {'component': value}} for value in invalid_components]
+        malformed += [{'metadata': {'component': {'hashes': value}}}
+            for value in [None, {}, 'hashes', [None], [[]], ['hash'], [{'alg': []}],
+                [{'alg': 'SHA-256', 'content': None}]]]
+        for document in malformed:
+            with self.subTest(document=document):
+                sbom.write_text(json.dumps(document))
+                result = subprocess.run(['python3', str(ROOT/'tools/verify_upstream.py'),
+                    '--input', str(source), '--upstream', str(source), '--namespace', 'org.webrtc',
+                    '--sbom', str(sbom)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Upstream verification failed:', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
 
     def test_numeric_android_platform_selection_ignores_too_old_platforms(self):
         sdk=self.work/'sdk'
