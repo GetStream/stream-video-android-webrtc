@@ -72,7 +72,9 @@ dependencies {
 
 `io.getstream:stream-video-webrtc-android-audioonly` is WebRTC built without video, with the same `org.webrtc` classes. It declares the `io.getstream:stream-video-webrtc-android` capability, so Gradle fails with a capability conflict when both artifacts are on one classpath. Use one or the other.
 
-`io.getstream:stream-video-webrtc-android-audioonly-repackaged` is the same build with `io.getstream.webrtc` classes. It conflicts the same way with `io.getstream:stream-video-webrtc-android-repackaged`, and can sit next to the `org.webrtc` artifacts.
+`io.getstream:stream-video-webrtc-android-audioonly-repackaged` is the same build with `io.getstream.webrtc` classes. It conflicts the same way with `io.getstream:stream-video-webrtc-android-repackaged`.
+
+Choose a single namespace per application. Even across namespaces the 156.0.12 inputs share 35 classes under `J` and `org.jni_zero`, which can trigger Android duplicate-class errors.
 
 ## Shared playback processor (opt-in)
 
@@ -124,8 +126,8 @@ clearly. Use strict mode below when the helper is required.
 `tools/prepare_aar.py` is the single preparation path used by Gradle publications and
 `publish-from-webrtc.yml`. It compiles the canonical Java source once per namespace with Java 8
 bytecode, adds only helper classes/license/provenance to `classes.jar`, and preserves all upstream
-classes, resources and native library bytes. No native ABI is compiled. An installed JDK 11+ and an
-Android API 23+ `android.jar` are needed only for callback-capable input requiring preparation.
+classes, resources and native library bytes. No native ABI is compiled. Use JDK 17 or newer to read WebRTC class files
+(version 61) and an Android API 23+ `android.jar` to prepare callback-capable input.
 Legacy and already matching prepared inputs need neither Android tooling nor compilation.
 
 ```sh
