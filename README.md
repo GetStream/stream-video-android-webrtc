@@ -146,19 +146,39 @@ task consumes this prepared output, including the audio-only Gradle module varia
 companions include the generated source in the matching namespace. Existing coordinates, signing,
 POM metadata and audio-only capability conflicts are preserved.
 
-`tests/java/org/webrtc/audio/CallRouteMonoMixerTest.java` contains Android/Robolectric behavior tests.
-Compile these tests against the **prepared AAR**, with Robolectric 4.11.1, JUnit 4.13.2, Truth 1.1.3 and Mockito
-5.19.0 (core and subclass) in an Android unit-test host; do not add the production Java source to that host. The tests
-include API 22/23, weak track identity/recreation, bounded PCM, byte order, routing and throttling.
-Packaging tests use synthetic Java/opaque native fixtures; real device route behavior still needs
-phone validation.
+`check` runs the packaging tests and `testMixer`. The latter compiles the canonical
+`tests/java/org/webrtc/audio/CallRouteMonoMixerTest.java` against the **prepared AAR**, then runs
+19 Robolectric tests, including actual API 22/23 sandboxes. Repackaged tests are generated in the
+matching namespace from the same test source. Production mixer source is never compiled into the
+test host. Test-only JUnit, Truth, Robolectric, Mockito and Android API dependencies are resolved
+only for callback-capable inputs; legacy inputs explicitly skip without resolving them or needing
+an Android SDK. These configurations are not publication dependencies or components.
+
+```sh
+./gradlew testMixer -PwebrtcAar=/path/to/patched-arm64.aar \
+  -PandroidJar=/path/to/android.jar -PrequirePlaybackProcessor=true
+```
+
+Inspection (`--inspect`) distinguishes `legacy`, `prepared` (matching helper, no compilation) and
+`supported` (callback present, compilation required). Promotions with a matching helper skip SDK
+installation. Inspection and copy paths read only `classes.jar`; native entries are streamed during
+augmentation/verification. ZIPs are checked before decompression: at most 100,000 entries, 2 GiB
+uncompressed overall, 512 MiB per entry, 256 MiB for `classes.jar` and a 1000:1 compression ratio.
+Malformed inputs fail clearly. Compilation puts the Android API jar first and disables annotation
+processing and implicit source compilation, so bundled platform classes/sources cannot override SDK
+symbols. Packaging fixtures are synthetic; physical route behavior still needs phone validation.
 
 ## Publishing process
 
 `publish-from-webrtc.yml` prepares downloaded AARs before its existing artifact commit, Maven tasks,
 GitHub release assets and SBOM generation. Legacy AARs pass through. For transformed AARs the workflow
-retains original upstream bytes separately, verifies their upstream SBOM/attestation and checks that
-only wrapper-owned Java additions differ. The resulting SBOM describes the final distributed AAR.
+retains original upstream bytes separately. Before any artifact commit or publication, a mandatory
+gate checks every variant's derivation (including audio-only), authenticates available upstream
+SBOMs and verifies their raw-AAR hashes. Missing SBOMs are allowed only for legacy inputs or variants
+without an upstream SBOM mapping; a missing expected SBOM for callback-capable full/repackaged input
+fails the gate. Attestation authenticates upstream bytes, not the wrapper's added mixer. Packaging
+and packaged-mixer tests also run before publication. The later optional SBOM job describes the
+final distributed AAR; it is no longer the first verification point.
 GitHub releases also carry `upstream-<aar filename>` companions so promotion of an already prepared
 release retains upstream verification; these companions are not Maven artifacts. Local feature
 changes do not commit AARs or change published dependency versions.

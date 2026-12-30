@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Add the shared Java playback processor to callback-capable AARs; never build native code."""
 import argparse
+import copy
+from contextlib import contextmanager
 import hashlib
 import io
 import json
@@ -55,12 +57,62 @@ def methods(data):
     return members()
 
 
+# Bounds apply before any entry is decompressed. Native payloads are streamed, not retained.
+MAX_ENTRIES = 100000
+MAX_ENTRY_BYTES = 512 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
+MAX_CLASSES_BYTES = 256 * 1024 * 1024
+MAX_COMPRESSION_RATIO = 1000
+CHUNK_BYTES = 1024 * 1024
+
+
+def validate_archive(archive, max_total=MAX_ARCHIVE_BYTES):
+    infos = archive.infolist()
+    if len(infos) > MAX_ENTRIES:
+        raise ValueError('ZIP entry count exceeds the supported limit')
+    names = [info.filename for info in infos]
+    if len(names) != len(set(names)):
+        raise ValueError('Duplicate ZIP entries are not supported')
+    if sum(info.file_size for info in infos) > max_total:
+        raise ValueError('ZIP uncompressed size exceeds the supported limit')
+    for info in infos:
+        if info.file_size > MAX_ENTRY_BYTES:
+            raise ValueError('ZIP entry size exceeds the supported limit: ' + info.filename)
+        if info.file_size > max(1, info.compress_size) * MAX_COMPRESSION_RATIO:
+            raise ValueError('ZIP compression ratio exceeds the supported limit: ' + info.filename)
+    return set(names)
+
+
 def entries(blob):
     with zipfile.ZipFile(io.BytesIO(blob)) as archive:
-        names = archive.namelist()
-        if len(names) != len(set(names)):
-            raise ValueError('Duplicate ZIP entries are not supported')
-        return {name: archive.read(name) for name in names}
+        validate_archive(archive, MAX_CLASSES_BYTES)
+        return {info.filename: archive.read(info) for info in archive.infolist()}
+
+
+@contextmanager
+def open_aar(path):
+    if Path(path).stat().st_size > MAX_ARCHIVE_BYTES:
+        raise ValueError('AAR compressed size exceeds the supported limit')
+    with zipfile.ZipFile(path) as archive:
+        names = validate_archive(archive)
+        if 'classes.jar' not in names:
+            raise ValueError('Input AAR has no classes.jar')
+        if archive.getinfo('classes.jar').file_size > MAX_CLASSES_BYTES:
+            raise ValueError('classes.jar size exceeds the supported limit')
+        yield archive
+
+
+def read_classes(path):
+    with open_aar(path) as archive:
+        return entries(archive.read('classes.jar'))
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as source:
+        for chunk in iter(lambda: source.read(CHUNK_BYTES), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def callback_available(classes, namespace):
@@ -121,18 +173,74 @@ def resource_paths(namespace):
     return root + Path(MARKER).name, root + Path(LICENSE).name
 
 
+def processor_source(namespace):
+    return SOURCE.read_text().replace('package org.webrtc.audio;', 'package ' + namespace + '.audio;')
+
+
+def provenance(classes, namespace):
+    marker_path, _ = resource_paths(namespace)
+    if marker_path not in classes:
+        if any(helper_entry(name, namespace) for name in classes):
+            raise ValueError('Refusing to overwrite an unmarked CallRouteMonoMixer')
+        return {}
+    marker = json.loads(classes[marker_path])
+    if not isinstance(marker, dict) or marker.get('format') != 1 or marker.get('namespace') != namespace:
+        raise ValueError('Unsupported playback processor provenance marker')
+    if not isinstance(marker.get('upstream_aar_sha256'), str) or not re.fullmatch('[0-9a-f]{64}', marker['upstream_aar_sha256']):
+        raise ValueError('Invalid original upstream AAR hash')
+    if not isinstance(marker.get('classes'), dict):
+        raise ValueError('Invalid playback processor class hashes')
+    return marker
+
+
+def matching_processor(classes, namespace, marker):
+    _, license_path = resource_paths(namespace)
+    recorded = marker.get('classes', {})
+    return (marker.get('source_sha256') == hashlib.sha256(processor_source(namespace).encode()).hexdigest()
+        and bool(recorded) and set(recorded) == {n for n in classes if helper_entry(n, namespace)}
+        and all(hashlib.sha256(classes[n]).hexdigest() == h for n, h in recorded.items())
+        and classes.get(license_path) == (ROOT / 'LICENSE').read_bytes())
+
+
+def inspect_input(source, namespace):
+    classes = read_classes(source)
+    if not callback_available(classes, namespace):
+        return 'legacy'
+    return 'prepared' if matching_processor(classes, namespace, provenance(classes, namespace)) else 'supported'
+
+
+def original_sha256(source, namespace):
+    classes = read_classes(source)
+    marker_path, _ = resource_paths(namespace)
+    marker = provenance(classes, namespace) if marker_path in classes else {}
+    return marker['upstream_aar_sha256'] if marker else file_sha256(source)
+
+
 def verify_derived(upstream, prepared, namespace):
     marker_path, license_path = resource_paths(namespace)
-    original = entries(Path(upstream).read_bytes()); final = entries(Path(prepared).read_bytes())
-    if set(original) != set(final): raise ValueError('Wrapper changed upstream AAR entry names')
-    for name in original:
-        if name != 'classes.jar' and original[name] != final[name]:
-            raise ValueError('Wrapper changed upstream AAR entry: ' + name)
-    old = entries(original['classes.jar']); new = entries(final['classes.jar'])
-    # Only our marked helper additions may differ; original WebRTC classes and native bytes stay exact.
+    with open_aar(upstream) as original, open_aar(prepared) as final:
+        if set(original.namelist()) != set(final.namelist()):
+            raise ValueError('Wrapper changed upstream AAR entry names')
+        for name in original.namelist():
+            if name == 'classes.jar':
+                continue
+            if original.getinfo(name).file_size != final.getinfo(name).file_size:
+                raise ValueError('Wrapper changed upstream AAR entry: ' + name)
+            with original.open(name) as before, final.open(name) as after:
+                while True:
+                    chunk = before.read(CHUNK_BYTES)
+                    if chunk != after.read(CHUNK_BYTES):
+                        raise ValueError('Wrapper changed upstream AAR entry: ' + name)
+                    if not chunk:
+                        break
+        old = entries(original.read('classes.jar')); new = entries(final.read('classes.jar'))
+    if old == new:
+        return  # A byte-preserving legacy input may already contain its own unrelated mixer.
+    # Only wrapper-owned helper entries may differ. Never retain complete native payloads.
     def stripped(items):
         return {n: d for n, d in items.items() if n not in (marker_path, license_path) and not helper_entry(n, namespace)}
-    if stripped(old) != stripped(new): raise ValueError('Wrapper changed upstream Java classes/resources')
+    if stripped(old) != stripped(new):
+        raise ValueError('Wrapper changed upstream Java classes/resources')
     if any(helper_entry(n, namespace) for n in old) and marker_path not in old:
         raise ValueError('Unmarked upstream mixer collision')
 
@@ -140,18 +248,19 @@ def verify_derived(upstream, prepared, namespace):
 def prepare(source, output, namespace, api_jar=None, require=False, source_output=None):
     marker_path, license_path = resource_paths(namespace)
     source = Path(source); output = Path(output)
-    if source.resolve() == output.resolve(): raise ValueError('Input and output must be different files')
-    aar = entries(source.read_bytes())
-    if 'classes.jar' not in aar: raise ValueError('Input AAR has no classes.jar')
-    classes = entries(aar['classes.jar'])
+    if source.resolve() == output.resolve():
+        raise ValueError('Input and output must be different files')
+    with open_aar(source) as archive:
+        dependencies_jar = archive.read('classes.jar')
+    classes = entries(dependencies_jar)
     if source_output:
         source_output = Path(source_output)
         source_output.mkdir(parents=True, exist_ok=True)
     supported = callback_available(classes, namespace)
     output.parent.mkdir(parents=True, exist_ok=True)
     if not supported:
-        if require: raise ValueError('Playback processor API missing: use an AAR containing WebRTC PR #174')
-        # Clean only the file this task generates, never a caller-supplied directory.
+        if require:
+            raise ValueError('Playback processor API missing: use an AAR containing WebRTC PR #174')
         if source_output:
             stale = source_output / namespace.replace('.', '/') / 'audio/CallRouteMonoMixer.java'
             if stale.is_file() and stale.resolve() != SOURCE.resolve():
@@ -159,42 +268,46 @@ def prepare(source, output, namespace, api_jar=None, require=False, source_outpu
         shutil.copyfile(source, output)
         print('LEGACY: callback absent; AAR copied byte-for-byte, CallRouteMonoMixer is not available')
         return False
-    if any(helper_entry(n, namespace) for n in classes) and marker_path not in classes:
-        raise ValueError('Refusing to overwrite an unmarked CallRouteMonoMixer')
-    text = SOURCE.read_text().replace('package org.webrtc.audio;', 'package ' + namespace + '.audio;')
-    source_hash = hashlib.sha256(text.encode()).hexdigest()
-    old_marker = json.loads(classes[marker_path]) if marker_path in classes else {}
-    if old_marker and (old_marker.get('format') != 1 or old_marker.get('namespace') != namespace):
-        raise ValueError('Unsupported playback processor provenance marker')
+    text = processor_source(namespace)
+    old_marker = provenance(classes, namespace)
     generated = namespace.replace('.', '/') + '/audio/CallRouteMonoMixer.java'
     if source_output:
         target = source_output / generated; target.parent.mkdir(parents=True, exist_ok=True); target.write_text(text)
-    # A prepared input is reusable without a compiler only if its recorded source and class hashes match.
-    recorded = old_marker.get('classes', {})
-    if old_marker.get('source_sha256') == source_hash and recorded and set(recorded) == {n for n in classes if helper_entry(n, namespace)} and all(hashlib.sha256(classes.get(n, b'')).hexdigest() == h for n, h in recorded.items()) and classes.get(license_path) == (ROOT / 'LICENSE').read_bytes():
+    if matching_processor(classes, namespace, old_marker):
         shutil.copyfile(source, output)
         print('PREPARED: matching processor already present; AAR copied byte-for-byte')
         return True
-    if any(n.upper().startswith("META-INF/") and n.upper().endswith((".SF", ".RSA", ".DSA", ".EC")) for n in classes):
-        raise ValueError("Cannot augment a signed classes.jar without invalidating its signatures")
+    if any(n.upper().startswith('META-INF/') and n.upper().endswith(('.SF', '.RSA', '.DSA', '.EC')) for n in classes):
+        raise ValueError('Cannot augment a signed classes.jar without invalidating its signatures')
     jar = android_jar(api_jar)
     with tempfile.TemporaryDirectory(prefix='stream-playback-') as folder:
         temp = Path(folder); java = temp / generated; java.parent.mkdir(parents=True); java.write_text(text)
-        dependencies = temp / 'webrtc.jar'; dependencies.write_bytes(aar['classes.jar'])
+        dependencies = temp / 'webrtc.jar'; dependencies.write_bytes(dependencies_jar)
         compiled = temp / 'classes'; compiled.mkdir()
-        subprocess.run(['javac', '--release', '8', '-proc:none', '-classpath', os.pathsep.join(map(str, [dependencies, jar])), '-d', str(compiled), str(java)], check=True)
+        sourcepath = temp / 'empty-sourcepath'; sourcepath.mkdir()
+        # Platform symbols must come from Android, even if an input bundles shadowing classes.
+        subprocess.run(['javac', '--release', '8', '-proc:none', '-implicit:none', '-sourcepath', str(sourcepath),
+            '-classpath', os.pathsep.join(map(str, [jar, dependencies])), '-d', str(compiled), str(java)], check=True)
         additions = {p.relative_to(compiled).as_posix(): p.read_bytes() for p in compiled.rglob('*.class')}
     if not additions or not all(helper_entry(n, namespace) for n in additions):
         raise ValueError('Unexpected compiled processor classes')
     for name in list(classes):
-        if helper_entry(name, namespace) or name in (marker_path, license_path): del classes[name]
+        if helper_entry(name, namespace) or name in (marker_path, license_path):
+            del classes[name]
     classes.update(additions)
     classes[license_path] = (ROOT / 'LICENSE').read_bytes()
-    classes[marker_path] = (json.dumps({'format': 1, 'namespace': namespace, 'source_sha256': source_hash, 'upstream_aar_sha256': old_marker.get('upstream_aar_sha256', hashlib.sha256(source.read_bytes()).hexdigest()), 'classes': {n: hashlib.sha256(d).hexdigest() for n, d in sorted(additions.items())}}, sort_keys=True, indent=2) + '\n').encode()
-    aar['classes.jar'] = packed(classes)
-    # Preserve every outer AAR entry's metadata/data; only classes.jar changes.
-    with zipfile.ZipFile(source) as original, zipfile.ZipFile(output, 'w') as final:
-        for info in original.infolist(): final.writestr(info, aar[info.filename])
+    # Compute the expensive original-file hash only when no retained original hash exists.
+    original_hash = old_marker['upstream_aar_sha256'] if old_marker else file_sha256(source)
+    classes[marker_path] = (json.dumps({'format': 1, 'namespace': namespace,
+        'source_sha256': hashlib.sha256(text.encode()).hexdigest(), 'upstream_aar_sha256': original_hash,
+        'classes': {n: hashlib.sha256(d).hexdigest() for n, d in sorted(additions.items())}}, sort_keys=True, indent=2) + '\n').encode()
+    with open_aar(source) as original, zipfile.ZipFile(output, 'w') as final:
+        for info in original.infolist():
+            if info.filename == 'classes.jar':
+                final.writestr(copy.copy(info), packed(classes))
+            else:
+                with original.open(info) as incoming, final.open(copy.copy(info), 'w') as outgoing:
+                    shutil.copyfileobj(incoming, outgoing, CHUNK_BYTES)
     verify_derived(source, output, namespace)
     print('PREPARED: shared ' + namespace + '.audio.CallRouteMonoMixer added; native code unchanged')
     return True
@@ -204,7 +317,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input', required=True)
     parser.add_argument('--output')
-    parser.add_argument('--inspect', action='store_true', help='Print supported or legacy without modifying files')
+    parser.add_argument('--inspect', action='store_true', help='Print legacy, prepared (no compilation) or supported (compilation needed)')
     parser.add_argument('--original-sha256', action='store_true', help='Print the retained original upstream AAR hash')
     parser.add_argument('--namespace', required=True, choices=['org.webrtc', 'io.getstream.webrtc'])
     parser.add_argument('--android-jar')
@@ -213,15 +326,9 @@ def main():
     parser.add_argument('--verify-upstream', help='Only verify final --input derives from this original AAR')
     args = parser.parse_args()
     if args.original_sha256:
-        aar = entries(Path(args.input).read_bytes()); classes = entries(aar['classes.jar'])
-        marker_path, _ = resource_paths(args.namespace)
-        value = json.loads(classes[marker_path]).get('upstream_aar_sha256') if marker_path in classes else hashlib.sha256(Path(args.input).read_bytes()).hexdigest()
-        if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value):
-            raise ValueError('Invalid original upstream AAR hash')
-        print(value)
+        print(original_sha256(args.input, args.namespace))
     elif args.inspect:
-        aar = entries(Path(args.input).read_bytes())
-        print('supported' if callback_available(entries(aar['classes.jar']), args.namespace) else 'legacy')
+        print(inspect_input(args.input, args.namespace))
     elif args.verify_upstream:
         verify_derived(args.verify_upstream, args.input, args.namespace)
     elif args.output:
@@ -230,5 +337,5 @@ def main():
 
 if __name__ == '__main__':
     try: main()
-    except (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+    except (ValueError, OSError, KeyError, IndexError, TypeError, struct.error, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         raise SystemExit('Playback processor packaging failed: ' + str(error))

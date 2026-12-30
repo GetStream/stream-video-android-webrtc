@@ -81,7 +81,8 @@ tasks.register<Exec>("testPackaging") {
     description = "Tests Java-only AAR preparation, all namespaces/variants, and legacy compatibility."
     commandLine("python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v")
 }
-tasks.named("check") { dependsOn("testPackaging") }
+apply(from = "tests/mixer-tests.gradle")
+tasks.named("check") { dependsOn("testPackaging", "testMixer") }
 tasks.named("assemble") { dependsOn(prepareAar) }
 
 tasks.register("verifyAar") {

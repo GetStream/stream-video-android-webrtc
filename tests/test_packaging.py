@@ -91,6 +91,18 @@ class PackagingTest(unittest.TestCase):
                     self.assertFalse(pack.prepare(source,final,namespace,'missing-android.jar'))
                 self.assertEqual(source.read_bytes(),final.read_bytes())
 
+    def test_legacy_input_with_existing_unmarked_mixer_remains_unchanged(self):
+        source = self.aar(api='legacy'); files = pack.entries(source.read_bytes())
+        classes = pack.entries(files['classes.jar'])
+        classes['org/webrtc/audio/CallRouteMonoMixer.class'] = b'pre-callback upstream class'
+        files['classes.jar'] = pack.packed(classes); source.write_bytes(pack.packed(files))
+        final = self.work/'legacy-copy.aar'
+        self.assertEqual(pack.inspect_input(source, 'org.webrtc'), 'legacy')
+        self.assertEqual(pack.original_sha256(source, 'org.webrtc'), pack.file_sha256(source))
+        self.assertFalse(pack.prepare(source, final, 'org.webrtc'))
+        self.assertEqual(source.read_bytes(), final.read_bytes())
+        pack.verify_derived(source, final, 'org.webrtc')
+
     def test_require_callback_fails_clearly_on_legacy(self):
         with self.assertRaisesRegex(ValueError,'Playback processor API missing'):
             pack.prepare(self.aar(api='legacy'),self.work/'out.aar','org.webrtc',require=True)
@@ -125,6 +137,73 @@ class PackagingTest(unittest.TestCase):
         files=pack.entries(final.read_bytes());files['jni/arm64-v8a/libfixture.so']=b'wrong';final.write_bytes(pack.packed(files))
         with self.assertRaisesRegex(ValueError,'changed upstream AAR entry'): pack.verify_derived(source,final,'org.webrtc')
 
+    def test_changed_upstream_java_class_fails_derivation_check(self):
+        source = self.aar(); final = self.work/'out.aar'
+        pack.prepare(source, final, 'org.webrtc', self.android)
+        files = pack.entries(final.read_bytes()); classes = pack.entries(files['classes.jar'])
+        classes['org/webrtc/audio/JavaAudioDeviceModule$Builder.class'] = b'changed upstream class'
+        files['classes.jar'] = pack.packed(classes); final.write_bytes(pack.packed(files))
+        with self.assertRaisesRegex(ValueError, 'changed upstream Java classes/resources'):
+            pack.verify_derived(source, final, 'org.webrtc')
+
+    def test_inspection_and_copy_paths_do_not_read_native_payloads_or_rehash_prepared_input(self):
+        source = self.aar(api='legacy'); final = self.work/'legacy.aar'
+        read = zipfile.ZipFile.read
+        def without_native(archive, name, *args, **kwargs):
+            entry = name.filename if isinstance(name, zipfile.ZipInfo) else name
+            self.assertFalse(entry.startswith('jni/'), 'Native payload decompressed on inspection/copy path')
+            return read(archive, name, *args, **kwargs)
+        with patch.object(zipfile.ZipFile, 'read', without_native):
+            self.assertEqual(pack.inspect_input(source, 'org.webrtc'), 'legacy')
+            pack.original_sha256(source, 'org.webrtc')
+            pack.prepare(source, final, 'org.webrtc')
+        source = self.aar(); prepared = self.work/'prepared.aar'
+        pack.prepare(source, prepared, 'org.webrtc', self.android)
+        with patch.object(zipfile.ZipFile, 'read', without_native), patch.object(pack, 'file_sha256', side_effect=AssertionError('Prepared input rehashed')):
+            self.assertEqual(pack.inspect_input(source, 'org.webrtc'), 'supported')
+            self.assertEqual(pack.inspect_input(prepared, 'org.webrtc'), 'prepared')
+            pack.original_sha256(prepared, 'org.webrtc')
+            pack.prepare(prepared, self.work/'again.aar', 'org.webrtc', 'missing.jar')
+
+    def test_archive_metadata_limits_fail_before_decompression(self):
+        blob = pack.packed({'one': b'x' * 50, 'two': b'y' * 50})
+        for key, value, message in [('MAX_ENTRIES', 1, 'entry count'),
+                ('MAX_ENTRY_BYTES', 10, 'entry size'), ('MAX_COMPRESSION_RATIO', 1, 'compression ratio')]:
+            with self.subTest(limit=key), patch.object(pack, key, value), patch.object(zipfile.ZipFile, 'read', side_effect=AssertionError('Read before checking bounds')):
+                with self.assertRaisesRegex(ValueError, message): pack.entries(blob)
+        with patch.object(pack, 'MAX_CLASSES_BYTES', 10), self.assertRaisesRegex(ValueError, 'uncompressed size'):
+            pack.entries(blob)
+
+    def test_missing_classes_and_truncated_class_have_friendly_cli_errors(self):
+        missing = self.work/'missing.aar'; missing.write_bytes(pack.packed({'manifest': b'none'}))
+        for args in [['--inspect'], ['--original-sha256'], ['--verify-upstream', str(missing)], ['--output', str(self.work/'out.aar')]]:
+            result = subprocess.run(['python3', str(ROOT/'tools/prepare_aar.py'), '--input', str(missing), '--namespace', 'org.webrtc', *args], capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0); self.assertIn('Input AAR has no classes.jar', result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+        source = self.aar(); files = pack.entries(source.read_bytes()); classes = pack.entries(files['classes.jar'])
+        classes['org/webrtc/audio/JavaAudioDeviceModule$Builder.class'] = b'\xca\xfe\xba\xbe'
+        files['classes.jar'] = pack.packed(classes); source.write_bytes(pack.packed(files))
+        result = subprocess.run(['python3', str(ROOT/'tools/prepare_aar.py'), '--input', str(source), '--namespace', 'org.webrtc', '--inspect'], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0); self.assertIn('Playback processor packaging failed:', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_android_sdk_symbols_win_over_input_platform_classes_and_sources(self):
+        source = self.aar(); poison = self.work/'poison.jar'
+        self.compile_jar({'android/media/AudioTrack.java': 'package android.media; public class AudioTrack {}'}, poison)
+        files = pack.entries(source.read_bytes()); classes = pack.entries(files['classes.jar'])
+        classes.update(pack.entries(poison.read_bytes()))
+        classes['android/media/AudioTrack.java'] = b'not valid source and must never be implicitly compiled'
+        files['classes.jar'] = pack.packed(classes); source.write_bytes(pack.packed(files))
+        self.assertTrue(pack.prepare(source, self.work/'out.aar', 'org.webrtc', self.android))
+        pack.verify_derived(source, self.work/'out.aar', 'org.webrtc')
+        consumer = self.work/'PlatformSymbols.java'
+        consumer.write_text('class PlatformSymbols { int channels(android.media.AudioTrack track) { return track.getChannelCount(); } }')
+        old_order = subprocess.run(['javac', '--release', '8', '-classpath',
+            os.pathsep.join(map(str, [poison, self.android])), '-d', str(self.work/'old-order'), str(consumer)],
+            capture_output=True, text=True)
+        self.assertNotEqual(old_order.returncode, 0)
+        self.assertIn('getChannelCount', old_order.stderr)
+
     def test_unmarked_mixer_collision_fails(self):
         source=self.aar();files=pack.entries(source.read_bytes());classes=pack.entries(files['classes.jar'])
         classes['org/webrtc/audio/CallRouteMonoMixer.class']=b'not ours';files['classes.jar']=pack.packed(classes);source.write_bytes(pack.packed(files))
@@ -143,6 +222,111 @@ class PackagingTest(unittest.TestCase):
             p=sdk/'platforms'/('android-'+version)/'android.jar';p.parent.mkdir(parents=True);p.write_bytes(b'jar')
         with patch.dict(os.environ,{'ANDROID_HOME':str(sdk)},clear=True):
             self.assertEqual(pack.android_jar(None).parent.name,'android-36')
+
+    def test_only_old_android_platforms_are_rejected(self):
+        sdk = self.work/'old-sdk'
+        for version in ['9', '22']:
+            jar = sdk/'platforms'/('android-'+version)/'android.jar'
+            jar.parent.mkdir(parents=True); jar.write_bytes(b'jar')
+        with patch.dict(os.environ, {'ANDROID_HOME': str(sdk)}, clear=True):
+            with self.assertRaisesRegex(ValueError, 'Android API 23'):
+                pack.android_jar(None)
+
+    def test_prepublication_verification_checks_raw_hash_and_all_variant_derivations(self):
+        import hashlib
+        verifier_spec = importlib.util.spec_from_file_location('verify_upstream', ROOT/'tools/verify_upstream.py')
+        import sys
+        with patch.dict(sys.modules, {'prepare_aar': pack}):
+            verifier = importlib.util.module_from_spec(verifier_spec); verifier_spec.loader.exec_module(verifier)
+        for namespace in ['org.webrtc', 'io.getstream.webrtc']:
+            raw = self.aar(namespace); final = self.work/'checked.aar'
+            pack.prepare(raw, final, namespace, self.android)
+            sbom = self.work/'upstream.json'
+            sbom.write_text(json.dumps({'metadata': {'component': {'hashes': [
+                {'alg': 'SHA-256', 'content': hashlib.sha256(raw.read_bytes()).hexdigest()}]}}}))
+            verifier.verify(raw, final, namespace, sbom)
+            verifier.verify(raw, final, namespace)  # Audio-only has no upstream SBOM.
+            sbom.write_text(json.dumps({'metadata': {'component': {'hashes': []}}}))
+            with self.assertRaisesRegex(ValueError, 'Upstream SBOM SHA-256 mismatch'):
+                verifier.verify(raw, final, namespace, sbom)
+        workflow = (ROOT/'.github/workflows/publish-from-webrtc.yml').read_text()
+        gate = workflow[workflow.index('- name: Verify upstream provenance before publication'):workflow.index('- name: Commit AAR artifact')]
+        self.assertNotIn('select(.upstream_sbom', gate)
+        self.assertIn('.variant, .asset_name, .upstream_sbom', gate)
+        self.assertIn('gh attestation verify', gate)
+        self.assertIn('tools/verify_upstream.py', gate)
+        self.assertLess(workflow.index('- name: Verify upstream provenance before publication'), workflow.index('- name: Publish\n'))
+        self.assertIn('./gradlew testMixer', gate)
+
+    def test_prepublication_shell_gate_fails_before_publish_on_bad_provenance(self):
+        import hashlib
+        import textwrap
+        workflow = (ROOT/'.github/workflows/publish-from-webrtc.yml').read_text()
+        gate = workflow.split('- name: Verify upstream provenance before publication', 1)[1].split('- name: Test wrapper packaging', 1)[0]
+        script = textwrap.dedent(gate.split('run: |\n', 1)[1])
+        workspace = self.work/'gate'; workspace.mkdir()
+        (workspace/'tools').symlink_to(ROOT/'tools', target_is_directory=True)
+        (workspace/'artifacts').mkdir(); (workspace/'build/upstream-aars').mkdir(parents=True)
+        sboms = workspace/'mock-sboms'; sboms.mkdir()
+        metadata = []
+        for variant, namespace in [('default', 'org.webrtc'), ('repackaged', 'io.getstream.webrtc'),
+                ('audio-only', 'org.webrtc'), ('audio-only-repackaged', 'io.getstream.webrtc')]:
+            name = variant+'.aar'; raw = workspace/'build/upstream-aars'/name
+            shutil.copyfile(self.aar(namespace), raw)
+            pack.prepare(raw, workspace/'artifacts'/name, namespace, self.android)
+            sbom = variant+'.json' if not variant.startswith('audio-only') else ''
+            if sbom:
+                (sboms/sbom).write_text(json.dumps({'metadata': {'component': {'hashes': [
+                    {'alg': 'SHA-256', 'content': hashlib.sha256(raw.read_bytes()).hexdigest()}]}}}))
+            metadata.append({'variant': variant, 'asset_name': name, 'upstream_sbom': sbom})
+        binaries = workspace/'bin'; binaries.mkdir()
+        gh = binaries/'gh'
+        gh.write_text('#!/usr/bin/env python3\n' + textwrap.dedent("""
+            import os, sys, shutil
+            from pathlib import Path
+            args = sys.argv[1:]
+            if args[:2] == ['release', 'view']:
+                print(os.environ['MOCK_ASSETS'])
+            elif args[:2] == ['release', 'download']:
+                name = args[args.index('--pattern')+1]
+                shutil.copyfile(Path(os.environ['MOCK_SBOMS'])/name, Path(args[args.index('--dir')+1])/name)
+            elif args[:2] == ['attestation', 'verify']:
+                if os.environ.get('FAIL_ATTESTATION') == '1':
+                    sys.exit('attestation rejected')
+            else:
+                sys.exit('Unexpected gh operation')
+        """)); gh.chmod(0o755)
+        publications = workspace/'publications.tsv'
+        publications.write_text(''.join(x['variant']+'\t'+x['asset_name']+'\tunused\tunused\n' for x in metadata))
+        env = dict(os.environ, PUBLICATIONS=str(publications), PATH=str(binaries)+os.pathsep+os.environ['PATH'],
+            PUBLICATION_METADATA=json.dumps(metadata), UPSTREAM_TAG='test-tag',
+            MOCK_ASSETS='default.json\nrepackaged.json', MOCK_SBOMS=str(sboms))
+        def run(**extra):
+            return subprocess.run(['bash', '-c', script], cwd=workspace, env=dict(env, **extra), capture_output=True, text=True)
+        result = run(); self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.count('Verified upstream bytes and wrapper derivation'), 4)
+        for malformed in ['[]', '{', json.dumps(metadata[:-1])]:
+            result = run(PUBLICATION_METADATA=malformed)
+            self.assertNotEqual(result.returncode, 0)
+        result = run(FAIL_ATTESTATION='1')
+        self.assertNotEqual(result.returncode, 0); self.assertIn('attestation rejected', result.stderr)
+        sbom_path = sboms/'default.json'; saved_sbom = sbom_path.read_bytes()
+        sbom_path.write_text('{"metadata":{"component":{"hashes":[]}}}')
+        result = run(); self.assertNotEqual(result.returncode, 0); self.assertIn('SBOM SHA-256 mismatch', result.stderr)
+        sbom_path.write_bytes(saved_sbom)
+        audio = workspace/'artifacts/audio-only.aar'; saved_audio = audio.read_bytes()
+        files = pack.entries(saved_audio); files['jni/arm64-v8a/libfixture.so'] = b'tampered'
+        audio.write_bytes(pack.packed(files))
+        result = run(); self.assertNotEqual(result.returncode, 0); self.assertIn('changed upstream AAR entry', result.stderr)
+        audio.write_bytes(saved_audio)
+        result = run(MOCK_ASSETS='repackaged.json')
+        self.assertNotEqual(result.returncode, 0); self.assertIn('Missing required upstream SBOM', result.stdout)
+        # A genuinely old full release with no SBOM still passes byte derivation.
+        shutil.copyfile(self.aar(api='legacy'), workspace/'build/upstream-aars/default.aar')
+        shutil.copyfile(workspace/'build/upstream-aars/default.aar', workspace/'artifacts/default.aar')
+        result = run(MOCK_ASSETS='repackaged.json')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('no upstream SBOM available (legacy/audio-only)', result.stdout)
 
     def test_upstream_source_and_release_bytes_are_distinct_sbom_inputs(self):
         workflow=(ROOT/'.github/workflows/publish-from-webrtc.yml').read_text()

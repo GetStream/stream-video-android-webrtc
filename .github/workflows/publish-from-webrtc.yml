@@ -399,6 +399,52 @@ jobs:
             mv "build/prepared-for-release/$asset_name" "artifacts/$asset_name"
           done < "$PUBLICATIONS"
 
+      # Fail before any commit or publication, for every variant including audio-only.
+      # Upstream attestation authenticates only the original artifact, not the added wrapper code.
+      - name: Verify upstream provenance before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.resolve_webrtc_release.outputs.tag }}
+          PUBLICATION_METADATA: ${{ steps.resolve_webrtc_release.outputs.publications }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/verified-sboms
+          gh release view "$UPSTREAM_TAG" --repo GetStream/webrtc --json assets \
+            --jq '.assets[].name' > build/verified-sboms/upstream-assets.txt
+          jq -er 'if type == "array" and length > 0 then .[] | [.variant, .asset_name, .upstream_sbom] | @tsv else error("empty publication metadata") end' \
+            <<<"$PUBLICATION_METADATA" > build/verified-sboms/publications.tsv
+          test -s build/verified-sboms/publications.tsv
+          test -s "$PUBLICATIONS"
+          cut -f1,2 "$PUBLICATIONS" | LC_ALL=C sort > build/verified-sboms/expected.tsv
+          cut -f1,2 build/verified-sboms/publications.tsv | LC_ALL=C sort > build/verified-sboms/actual.tsv
+          cmp build/verified-sboms/expected.tsv build/verified-sboms/actual.tsv
+          while IFS=$'\t' read -r variant asset_name upstream_sbom; do
+            namespace=org.webrtc
+            case "$variant" in *repackaged) namespace=io.getstream.webrtc ;; esac
+            verification=(python3 tools/verify_upstream.py --input "artifacts/$asset_name"
+              --upstream "build/upstream-aars/$asset_name" --namespace "$namespace")
+            if [ -n "$upstream_sbom" ] && grep -Fxq "$upstream_sbom" build/verified-sboms/upstream-assets.txt; then
+              gh release download "$UPSTREAM_TAG" --repo GetStream/webrtc \
+                --dir build/verified-sboms --pattern "$upstream_sbom" --clobber
+              gh attestation verify "build/verified-sboms/$upstream_sbom" --repo GetStream/webrtc
+              verification+=(--sbom "build/verified-sboms/$upstream_sbom")
+            elif [ -n "$upstream_sbom" ] && [ "$(python3 tools/prepare_aar.py --input "artifacts/$asset_name" --namespace "$namespace" --inspect)" != legacy ]; then
+              echo "Missing required upstream SBOM for callback-capable $variant"
+              exit 1
+            else
+              echo "$variant: no upstream SBOM available (legacy/audio-only); original-byte derivation is still mandatory"
+            fi
+            "${verification[@]}"
+          done < build/verified-sboms/publications.tsv
+
+      - name: Test wrapper packaging and packaged mixer
+        run: |
+          set -euo pipefail
+          ./gradlew testPackaging < /dev/null
+          while IFS=$'\t' read -r variant _ _ _; do
+            ORG_GRADLE_PROJECT_publishVariant="$variant" ./gradlew testMixer < /dev/null
+          done < "$PUBLICATIONS"
+
       # Persist the downloaded AARs in this repository before running the Maven publication.
       - name: Commit AAR artifact
         id: commit_aar
