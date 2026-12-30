@@ -216,6 +216,83 @@ class PackagingTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'signed classes.jar'):
             pack.prepare(source,self.work/'out.aar','org.webrtc',self.android)
 
+    def test_signed_outer_callback_aar_is_not_silently_invalidated(self):
+        for namespace in ['org.webrtc', 'io.getstream.webrtc']:
+            with self.subTest(namespace=namespace):
+                source = self.aar(namespace, extra={'META-INF/SIGNER.SF': b'signature marker',
+                    'META-INF/SIGNER.RSA': b'signature block marker'})
+                with self.assertRaisesRegex(ValueError, 'signed AAR'):
+                    pack.prepare(source, self.work/'signed-out.aar', namespace, self.android)
+
+    def test_outer_signature_markers_on_unchanged_inputs_remain_byte_identical(self):
+        for namespace in ['org.webrtc', 'io.getstream.webrtc']:
+            source = self.aar(namespace, 'legacy', extra={'META-INF/SIGNER.SF': b'signature marker'})
+            final = self.work/'legacy-signed-copy.aar'
+            self.assertFalse(pack.prepare(source, final, namespace))
+            self.assertEqual(source.read_bytes(), final.read_bytes())
+            raw = self.aar(namespace); prepared = self.work/'prepared-for-signing.aar'
+            pack.prepare(raw, prepared, namespace, self.android)
+            files = pack.entries(prepared.read_bytes()); files['META-INF/SIGNER.SF'] = b'signature marker'
+            prepared.write_bytes(pack.packed(files))
+            with patch.object(pack.subprocess, 'run', side_effect=AssertionError('Recompiled unchanged signed input')):
+                pack.prepare(prepared, final, namespace, 'missing.jar')
+            self.assertEqual(prepared.read_bytes(), final.read_bytes())
+
+    def assert_malformed_aar_cli_errors(self, source):
+        commands = [
+            ('prepare_aar.py', ['--inspect'], 'Playback processor packaging failed:'),
+            ('verify_upstream.py', ['--upstream', str(source)], 'Upstream verification failed:'),
+        ]
+        for tool, extra, prefix in commands:
+            with self.subTest(tool=tool, source=source.name):
+                result = subprocess.run(['python3', str(ROOT/'tools'/tool), '--input', str(source),
+                    '--namespace', 'org.webrtc', *extra], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(prefix, result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+
+    def test_encrypted_and_unsupported_zip_metadata_fail_clearly(self):
+        import struct
+        clean = pack.packed({'classes.jar': self.fixtures[('org.webrtc', 'supported')]})
+        for kind in ['encrypted', 'unsupported']:
+            blob = bytearray(clean); central = blob.index(b'PK\x01\x02')
+            if kind == 'encrypted':
+                struct.pack_into('<H', blob, 6, 1)
+                struct.pack_into('<H', blob, central + 8, 1)
+            else:
+                struct.pack_into('<H', blob, 8, 99)
+                struct.pack_into('<H', blob, central + 10, 99)
+            source = self.work/(kind+'.aar'); source.write_bytes(blob)
+            self.assert_malformed_aar_cli_errors(source)
+
+    def test_corrupt_deflate_and_truncated_archives_fail_clearly(self):
+        import struct
+        clean = pack.packed({'classes.jar': self.fixtures[('org.webrtc', 'supported')]})
+        blob = bytearray(clean)
+        name_size, extra_size = struct.unpack_from('<HH', blob, 26)
+        offset = 30 + name_size + extra_size
+        blob[offset] = (blob[offset] & ~6) | 6  # Reserved DEFLATE block type.
+        corrupt = self.work/'corrupt.aar'; corrupt.write_bytes(blob)
+        truncated = self.work/'truncated.aar'; truncated.write_bytes(clean[:-30])
+        for source in [corrupt, truncated]:
+            self.assert_malformed_aar_cli_errors(source)
+
+    def test_zip_reader_exception_variants_are_reported_by_both_clis(self):
+        import runpy
+        import sys
+        import zlib
+        source = self.aar()
+        for error_type in [zlib.error, RuntimeError, NotImplementedError, EOFError]:
+            for tool, extra, prefix in [('prepare_aar.py', ['--inspect'], 'Playback processor packaging failed:'),
+                    ('verify_upstream.py', ['--upstream', str(source)], 'Upstream verification failed:')]:
+                with self.subTest(error=error_type.__name__, tool=tool):
+                    args = [str(ROOT/'tools'/tool), '--input', str(source), '--namespace', 'org.webrtc', *extra]
+                    with patch.object(sys, 'argv', args), patch.dict(sys.modules, {'prepare_aar': pack}), \
+                            patch.object(zipfile.ZipFile, 'read', side_effect=error_type('Malformed ZIP member')):
+                        with self.assertRaises(SystemExit) as failure:
+                            runpy.run_path(str(ROOT/'tools'/tool), run_name='__main__')
+                    self.assertIn(prefix, str(failure.exception))
+
     def test_numeric_android_platform_selection_ignores_too_old_platforms(self):
         sdk=self.work/'sdk'
         for version in ['9','23','35','36']:

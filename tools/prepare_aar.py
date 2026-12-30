@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'processor/src/main/java/org/webrtc/audio/CallRouteMonoMixer.java'
@@ -76,6 +77,11 @@ def validate_archive(archive, max_total=MAX_ARCHIVE_BYTES):
     if sum(info.file_size for info in infos) > max_total:
         raise ValueError('ZIP uncompressed size exceeds the supported limit')
     for info in infos:
+        if info.flag_bits & 1:
+            raise ValueError('Encrypted ZIP entries are not supported: ' + info.filename)
+        if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED,
+                zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            raise ValueError('Unsupported ZIP compression method: ' + str(info.compress_type))
         if info.file_size > MAX_ENTRY_BYTES:
             raise ValueError('ZIP entry size exceeds the supported limit: ' + info.filename)
         if info.file_size > max(1, info.compress_size) * MAX_COMPRESSION_RATIO:
@@ -173,6 +179,11 @@ def resource_paths(namespace):
     return root + Path(MARKER).name, root + Path(LICENSE).name
 
 
+def has_jar_signatures(names):
+    return any(name.upper().startswith('META-INF/')
+        and name.upper().endswith(('.SF', '.RSA', '.DSA', '.EC')) for name in names)
+
+
 def processor_source(namespace):
     return SOURCE.read_text().replace('package org.webrtc.audio;', 'package ' + namespace + '.audio;')
 
@@ -251,6 +262,7 @@ def prepare(source, output, namespace, api_jar=None, require=False, source_outpu
     if source.resolve() == output.resolve():
         raise ValueError('Input and output must be different files')
     with open_aar(source) as archive:
+        outer_names = archive.namelist()
         dependencies_jar = archive.read('classes.jar')
     classes = entries(dependencies_jar)
     if source_output:
@@ -277,7 +289,9 @@ def prepare(source, output, namespace, api_jar=None, require=False, source_outpu
         shutil.copyfile(source, output)
         print('PREPARED: matching processor already present; AAR copied byte-for-byte')
         return True
-    if any(n.upper().startswith('META-INF/') and n.upper().endswith(('.SF', '.RSA', '.DSA', '.EC')) for n in classes):
+    if has_jar_signatures(outer_names):
+        raise ValueError('Cannot augment a signed AAR without invalidating its signatures')
+    if has_jar_signatures(classes):
         raise ValueError('Cannot augment a signed classes.jar without invalidating its signatures')
     jar = android_jar(api_jar)
     with tempfile.TemporaryDirectory(prefix='stream-playback-') as folder:
@@ -337,5 +351,6 @@ def main():
 
 if __name__ == '__main__':
     try: main()
-    except (ValueError, OSError, KeyError, IndexError, TypeError, struct.error, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
+    except (ValueError, OSError, KeyError, IndexError, TypeError, struct.error,
+            subprocess.CalledProcessError, zipfile.BadZipFile, zlib.error, RuntimeError, EOFError) as error:
         raise SystemExit('Playback processor packaging failed: ' + str(error))
