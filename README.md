@@ -88,11 +88,13 @@ import org.webrtc.audio.JavaAudioDeviceModule;
 
 AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
 JavaAudioDeviceModule module = JavaAudioDeviceModule.builder(context)
+    .setUseStereoOutput(true)
     .setPlaybackAudioProcessor(new CallRouteMonoMixer(audioManager))
     .createAudioDeviceModule();
 ```
 
-For either repackaged artifact, change both imports to `io.getstream.webrtc.audio`.
+This example enables stereo playback. If the host already configures output channels, keep its setting.
+The mixer leaves mono output unchanged. For either repackaged artifact, change both imports to `io.getstream.webrtc.audio`.
 The full and audio-only artifacts use the same source and API; do not combine artifacts with the
 same Java namespace. There is no Kotlin runtime or mobile SDK dependency. Framework hosts register
 on the builder they actually use; copying the processor into each SDK is unnecessary.
