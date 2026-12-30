@@ -1,6 +1,7 @@
 import javax.inject.Inject
 
 plugins {
+    base
     id("com.vanniktech.maven.publish") version "0.34.0"
     id("signing")
 }
@@ -33,9 +34,58 @@ val mavenArtifactId = when (publishVariant) {
     else -> "stream-video-webrtc-android"
 }
 val aarFileName = variantAars.getValue(publishVariant)
-val aarFile = file("artifacts/$aarFileName")
+val inputAar = providers.gradleProperty("webrtcAar")
+    .map { file(it) }.getOrElse(file("artifacts/$aarFileName"))
+val aarFile = layout.buildDirectory.file("prepared-aars/$publishVariant/$aarFileName").get().asFile
+val processorSources = layout.buildDirectory.dir("generated/processor-sources/$publishVariant")
+val processorNamespace = if (isRepackaged || isAudioOnlyRepackaged) "io.getstream.webrtc" else "org.webrtc"
+val requireProcessor = providers.gradleProperty("requirePlaybackProcessor").getOrElse("false").toBoolean()
+val androidApiJar = providers.gradleProperty("androidJar").orNull
+val prepareAar = tasks.register<Exec>("prepareAar") {
+    description = "Adds the shared Java processor when the input AAR supports the playback callback."
+    inputs.file(inputAar)
+    inputs.file("tools/prepare_aar.py")
+    inputs.file("processor/src/main/java/org/webrtc/audio/CallRouteMonoMixer.java")
+    inputs.file("LICENSE")
+    inputs.property("namespace", processorNamespace)
+    inputs.property("requirePlaybackProcessor", requireProcessor)
+    // Resolve Android only inside the Python tool after capability detection. Legacy inputs
+    // remain usable without an Android SDK. Record the configured toolchain for task caching.
+    inputs.property("androidJar", androidApiJar ?: "")
+    if (androidApiJar != null) inputs.file(androidApiJar)
+    val configuredSdk = System.getenv("ANDROID_HOME") ?: System.getenv("ANDROID_SDK_ROOT")
+    if (configuredSdk != null) {
+        inputs.files(fileTree("$configuredSdk/platforms") { include("android-*/android.jar") })
+    }
+    val compilerPath = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+        .map { file("$it/javac") }.firstOrNull { it.isFile && it.canExecute() }
+    if (compilerPath != null) inputs.file(compilerPath.canonicalFile)
+    inputs.property("PATH", System.getenv("PATH") ?: "")
+    inputs.property("javaRuntime", System.getProperty("java.runtime.version"))
+    inputs.property("JAVA_HOME", System.getenv("JAVA_HOME") ?: "")
+    inputs.property("ANDROID_HOME", System.getenv("ANDROID_HOME") ?: "")
+    inputs.property("ANDROID_SDK_ROOT", System.getenv("ANDROID_SDK_ROOT") ?: "")
+    outputs.file(aarFile)
+    outputs.dir(processorSources)
+    doFirst {
+        val arguments = mutableListOf("python3", "tools/prepare_aar.py", "--input", inputAar.absolutePath,
+            "--output", aarFile.absolutePath, "--namespace", processorNamespace,
+            "--source-output", processorSources.get().asFile.absolutePath)
+        if (androidApiJar != null) arguments.addAll(listOf("--android-jar", androidApiJar))
+        if (requireProcessor) arguments.add("--require-callback")
+        commandLine(arguments)
+    }
+}
+
+tasks.register<Exec>("testPackaging") {
+    description = "Tests Java-only AAR preparation, all namespaces/variants, and legacy compatibility."
+    commandLine("python3", "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v")
+}
+tasks.named("check") { dependsOn("testPackaging") }
+tasks.named("assemble") { dependsOn(prepareAar) }
 
 tasks.register("verifyAar") {
+    dependsOn(prepareAar)
     doLast {
         if (!aarFile.exists()) {
             throw GradleException("$aarFileName not found in artifacts/ directory.")
@@ -49,11 +99,10 @@ val androidSourcesJar = tasks.register<Jar>("androidSourcesJar") {
     destinationDirectory.set(layout.buildDirectory.dir("distributions"))
     archiveBaseName.set(mavenArtifactId)
     archiveClassifier.set("sources")
-    // This project only contains pre-built AAR artifacts, no source code
-    // Create an empty sources jar to satisfy Maven Central requirements.
-    // Leave the other variants' AARs out when they are in the repo too.
-    from(file("artifacts/"))
-    exclude(variantAars.values - aarFileName)
+    dependsOn(prepareAar)
+    // Retain the selected AAR companion and include the exact generated Java namespace source.
+    from(aarFile)
+    from(processorSources)
     includeEmptyDirs = false
 }
 
@@ -114,6 +163,7 @@ val prebuiltAarComponent = if (conflictingArtifactId != null) {
         }
         outgoing {
             artifact(aarFile) {
+                builtBy(prepareAar)
                 type = "aar"
                 extension = "aar"
             }
@@ -133,8 +183,9 @@ val prebuiltAarComponent = if (conflictingArtifactId != null) {
 }
 
 tasks.register("printAllArtifacts") {
-    dependsOn(androidSourcesJar, javadocJar)
+    dependsOn(prepareAar, androidSourcesJar, javadocJar)
 
+    doLast {
     println("📦 Artifacts that will be published:")
     println("   Group ID: io.getstream")
     println("   Artifact ID: $mavenArtifactId")
@@ -146,6 +197,7 @@ tasks.register("printAllArtifacts") {
     println("")
     println("   Repositories: ${publishTargets.joinToString()}")
     println("   Signing: ${if (isSnapshot) "Disabled (SNAPSHOT)" else "Required"}")
+    }
 }
 
 mavenPublishing {
@@ -222,7 +274,7 @@ afterEvaluate {
                 from(prebuiltAarComponent)
                 pom.packaging = "aar"
             } else {
-                artifact(aarFile)
+                artifact(aarFile) { builtBy(prepareAar) }
             }
             artifact(androidSourcesJar)
             artifact(javadocJar)

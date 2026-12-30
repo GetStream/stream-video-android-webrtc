@@ -74,8 +74,90 @@ dependencies {
 
 `io.getstream:stream-video-webrtc-android-audioonly-repackaged` is the same build with `io.getstream.webrtc` classes. It conflicts the same way with `io.getstream:stream-video-webrtc-android-repackaged`, and can sit next to the `org.webrtc` artifacts.
 
-## Publishing Process
+## Shared playback processor (opt-in)
 
+A wrapper built from an AAR containing [WebRTC PR #174](https://github.com/GetStream/webrtc/pull/174)
+includes `CallRouteMonoMixer` in its `classes.jar`. Native Android, React Native Android and Flutter
+Android hosts can register the same Java implementation once when creating their audio module:
+
+```java
+import android.content.Context;
+import android.media.AudioManager;
+import org.webrtc.audio.CallRouteMonoMixer;
+import org.webrtc.audio.JavaAudioDeviceModule;
+
+AudioManager audioManager = (AudioManager) context.getSystemService(Context.AUDIO_SERVICE);
+JavaAudioDeviceModule module = JavaAudioDeviceModule.builder(context)
+    .setPlaybackAudioProcessor(new CallRouteMonoMixer(audioManager))
+    .createAudioDeviceModule();
+```
+
+For either repackaged artifact, change both imports to `io.getstream.webrtc.audio`.
+The full and audio-only artifacts use the same source and API; do not combine artifacts with the
+same Java namespace. There is no Kotlin runtime or mobile SDK dependency. Framework hosts register
+on the builder they actually use; copying the processor into each SDK is unnecessary.
+
+The processor averages interleaved PCM16 left/right samples onto both channels on Bluetooth SCO
+routes, and on Samsung speaker/earpiece routes in `MODE_IN_COMMUNICATION`. Other routes keep stereo.
+A signal present on only one channel becomes half amplitude in each channel. Route inspection
+requires API 23; older platforms pass through. Route/mode updates are observed within ten playback
+callbacks (normally 100 ms), immediately on track recreation. This processor does not set audio mode,
+select a route, or own/release the track.
+
+One instance belongs to one audio device module/playback thread. The synchronous callback borrows
+native-endian PCM16 for `[0, sizeInBytes)` only; it retains neither PCM nor a strong track reference.
+It preserves buffer position, limit and byte order, uses absolute accesses and allocates only a weak
+identity when the track changes. Invalid/incomplete stereo sizes pass through. WebRTC's callback
+runner bypasses processing while muted, restores the write buffer, and silences the current frame
+and disables the processor for that playback thread if it throws. Never block, retain buffers or
+write to the Android track from a processor.
+
+**Dependency gate:** a released wrapper must contain the matching callback API before applications
+can compile this registration. No future version is assumed here. Older upstream AARs remain
+byte-for-byte unchanged and do not expose this helper. An incomplete callback API fails preparation
+clearly. Use strict mode below when the helper is required.
+
+## Java-only preparation and checks
+
+`tools/prepare_aar.py` is the single preparation path used by Gradle publications and
+`publish-from-webrtc.yml`. It compiles the canonical Java source once per namespace with Java 8
+bytecode, adds only helper classes/license/provenance to `classes.jar`, and preserves all upstream
+classes, resources and native library bytes. No native ABI is compiled. An installed JDK 11+ and an
+Android API 23+ `android.jar` are needed only for callback-capable input requiring preparation.
+Legacy and already matching prepared inputs need neither Android tooling nor compilation.
+
+```sh
+# Java fixture tests for all four variants, legacy compatibility and packaged consumer execution.
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+
+# Local-only input override: does not change committed artifacts or dependency versions.
+./gradlew check prepareAar androidSourcesJar \
+  -PwebrtcAar=/path/to/patched-arm64.aar \
+  -PandroidJar=/path/to/android.jar -PrequirePlaybackProcessor=true
+# Select repackaged, audio-only or audio-only-repackaged with -PpublishVariant=... .
+```
+
+The output is `build/prepared-aars/<variant>/<input artifact filename>`. Every direct publication
+task consumes this prepared output, including the audio-only Gradle module variants. Sources
+companions include the generated source in the matching namespace. Existing coordinates, signing,
+POM metadata and audio-only capability conflicts are preserved.
+
+`tests/java/org/webrtc/audio/CallRouteMonoMixerTest.java` contains Android/Robolectric behavior tests.
+Compile these tests against the **prepared AAR**, with Robolectric 4.11.1, JUnit 4.13.2, Truth 1.1.3 and Mockito
+5.19.0 (core and subclass) in an Android unit-test host; do not add the production Java source to that host. The tests
+include API 22/23, weak track identity/recreation, bounded PCM, byte order, routing and throttling.
+Packaging tests use synthetic Java/opaque native fixtures; real device route behavior still needs
+phone validation.
+
+## Publishing process
+
+`publish-from-webrtc.yml` prepares downloaded AARs before its existing artifact commit, Maven tasks,
+GitHub release assets and SBOM generation. Legacy AARs pass through. For transformed AARs the workflow
+retains original upstream bytes separately, verifies their upstream SBOM/attestation and checks that
+only wrapper-owned Java additions differ. The resulting SBOM describes the final distributed AAR.
+GitHub releases also carry `upstream-<aar filename>` companions so promotion of an already prepared
+release retains upstream verification; these companions are not Maven artifacts. Local feature
+changes do not commit AARs or change published dependency versions.
 
 ## License
 
