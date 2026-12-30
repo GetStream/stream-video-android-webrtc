@@ -100,10 +100,10 @@ jobs:
           fetch-depth: 0
 
       # Install the Java toolchain required by the Gradle publish tasks.
-      - name: Set up JDK 11
+      - name: Set up JDK 17
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          java-version: "11"
+          java-version: "17"
           distribution: "temurin"
 
       # Validate the upstream release URL, extract its tag, sanitize it into the base version,
@@ -335,12 +335,114 @@ jobs:
             exit 1
           fi
 
-      # Download the upstream Android WebRTC artifacts into the local artifacts folder.
+      # Preserve the ORIGINAL input separately: prepared incoming/promoted wrapper releases
+      # carry a raw companion so upstream attestations keep verifying the upstream bytes.
       - name: Download AAR artifact
         run: |
-          mkdir -p artifacts
-          while IFS=$'\t' read -r _ asset_name _ download_url; do
+          set -euo pipefail
+          mkdir -p artifacts build/upstream-aars
+          while IFS=$'\t' read -r variant asset_name _ download_url; do
             curl --fail --location --show-error --output "artifacts/$asset_name" "$download_url"
+            namespace=org.webrtc
+            case "$variant" in *repackaged) namespace=io.getstream.webrtc ;; esac
+            original_hash=$(python3 tools/prepare_aar.py --input "artifacts/$asset_name" --namespace "$namespace" --original-sha256)
+            input_hash=$(sha256sum "artifacts/$asset_name" | cut -d' ' -f1)
+            if [ "$original_hash" = "$input_hash" ]; then
+              cp "artifacts/$asset_name" "build/upstream-aars/$asset_name"
+            else
+              curl --fail --location --show-error --output "build/upstream-aars/$asset_name" \
+                "${download_url%/*}/upstream-$asset_name"
+            fi
+            echo "$original_hash  build/upstream-aars/$asset_name" | sha256sum --check -
+          done < "$PUBLICATIONS"
+
+      - name: Retain original AARs for SBOM and promotion
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: original-upstream-aars
+          path: build/upstream-aars
+          retention-days: 1
+          if-no-files-found: error
+
+      # Legacy releases remain byte-for-byte compatible and do not need an Android SDK.
+      - name: Inspect playback processor support
+        id: processor
+        run: |
+          set -euo pipefail
+          required=false
+          while IFS=$'\t' read -r variant asset_name _ _; do
+            namespace=org.webrtc
+            case "$variant" in *repackaged) namespace=io.getstream.webrtc ;; esac
+            support=$(python3 tools/prepare_aar.py --input "artifacts/$asset_name" --namespace "$namespace" --inspect)
+            if [ "$support" = supported ]; then required=true; fi
+          done < "$PUBLICATIONS"
+          echo "required=$required" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Android Java API tools
+        if: steps.processor.outputs.required == 'true'
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+
+      - name: Install Android API jar
+        if: steps.processor.outputs.required == 'true'
+        run: sdkmanager "platforms;android-35"
+
+      # Commit, Maven publication, release assets and SBOM must describe the same final bytes.
+      # This compiles Java only; no native build, ABI selection or version guessing occurs.
+      - name: Prepare shared playback processor
+        run: |
+          set -euo pipefail
+          while IFS=$'\t' read -r variant asset_name _ _; do
+            namespace=org.webrtc
+            case "$variant" in *repackaged) namespace=io.getstream.webrtc ;; esac
+            python3 tools/prepare_aar.py --input "artifacts/$asset_name" \
+              --output "build/prepared-for-release/$asset_name" --namespace "$namespace"
+            mv "build/prepared-for-release/$asset_name" "artifacts/$asset_name"
+          done < "$PUBLICATIONS"
+
+      # Fail before any commit or publication, for every variant including audio-only.
+      # Upstream attestation authenticates only the original artifact, not the added wrapper code.
+      - name: Verify upstream provenance before publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_TAG: ${{ steps.resolve_webrtc_release.outputs.tag }}
+          PUBLICATION_METADATA: ${{ steps.resolve_webrtc_release.outputs.publications }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/verified-sboms
+          gh release view "$UPSTREAM_TAG" --repo GetStream/webrtc --json assets \
+            --jq '.assets[].name' > build/verified-sboms/upstream-assets.txt
+          jq -er 'if type == "array" and length > 0 then .[] | [.variant, .asset_name, .upstream_sbom] | @tsv else error("empty publication metadata") end' \
+            <<<"$PUBLICATION_METADATA" > build/verified-sboms/publications.tsv
+          test -s build/verified-sboms/publications.tsv
+          test -s "$PUBLICATIONS"
+          cut -f1,2 "$PUBLICATIONS" | LC_ALL=C sort > build/verified-sboms/expected.tsv
+          cut -f1,2 build/verified-sboms/publications.tsv | LC_ALL=C sort > build/verified-sboms/actual.tsv
+          cmp build/verified-sboms/expected.tsv build/verified-sboms/actual.tsv
+          while IFS=$'\t' read -r variant asset_name upstream_sbom; do
+            namespace=org.webrtc
+            case "$variant" in *repackaged) namespace=io.getstream.webrtc ;; esac
+            verification=(python3 tools/verify_upstream.py --input "artifacts/$asset_name"
+              --upstream "build/upstream-aars/$asset_name" --namespace "$namespace")
+            if [ -n "$upstream_sbom" ] && grep -Fxq "$upstream_sbom" build/verified-sboms/upstream-assets.txt; then
+              gh release download "$UPSTREAM_TAG" --repo GetStream/webrtc \
+                --dir build/verified-sboms --pattern "$upstream_sbom" --clobber
+              gh attestation verify "build/verified-sboms/$upstream_sbom" --repo GetStream/webrtc
+              verification+=(--sbom "build/verified-sboms/$upstream_sbom")
+            elif [ -n "$upstream_sbom" ] && [ "$(python3 tools/prepare_aar.py --input "artifacts/$asset_name" --namespace "$namespace" --inspect)" != legacy ]; then
+              echo "Missing required upstream SBOM for callback-capable $variant"
+              exit 1
+            else
+              echo "$variant: no upstream SBOM available (legacy/audio-only); original-byte derivation is still mandatory"
+            fi
+            "${verification[@]}"
+          done < build/verified-sboms/publications.tsv
+
+      - name: Test wrapper packaging and packaged mixer
+        run: |
+          set -euo pipefail
+          ./gradlew testPackaging < /dev/null
+          while IFS=$'\t' read -r variant _ _ _; do
+            ORG_GRADLE_PROJECT_publishVariant="$variant" ./gradlew testMixer < /dev/null
           done < "$PUBLICATIONS"
 
       # Persist the downloaded AARs in this repository before running the Maven publication.
@@ -557,17 +659,27 @@ jobs:
             test -s "artifacts/$asset_name"
           done < "$RUNNER_TEMP/sboms.tsv"
 
-      # The SBOM records the AAR's SHA-256, so the check below also proves that the
-      # committed AAR is the one GetStream/webrtc's release workflow built.
+      - name: Take original upstream AARs
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: original-upstream-aars
+          path: upstream-aars
+
+      # Attest the upstream SBOM and download its ORIGINAL AAR independently of wrapper
+      # augmentation (including incoming/promoted repackaged inputs). Verify derivation below.
       - name: Download and verify the upstream SBOM
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_TAG: ${{ needs.publish.outputs.tag }}
         run: |
           set -euo pipefail
-          while IFS=$'\t' read -r _ _ upstream_sbom; do
+          while IFS=$'\t' read -r asset_name _ upstream_sbom; do
             gh release download "$UPSTREAM_TAG" --repo GetStream/webrtc --dir upstream --pattern "$upstream_sbom"
             gh attestation verify "upstream/$upstream_sbom" --repo GetStream/webrtc
+            namespace=org.webrtc
+            case "$asset_name" in *repackaged*) namespace=io.getstream.webrtc ;; esac
+            python3 tools/prepare_aar.py --input "artifacts/$asset_name" \
+              --namespace "$namespace" --verify-upstream "upstream-aars/$asset_name"
           done < "$RUNNER_TEMP/sboms.tsv"
 
       - name: Write the SBOM
@@ -582,7 +694,7 @@ jobs:
           while IFS=$'\t' read -r asset_name artifact_id upstream_sbom; do
             python3 .github/scripts/sbom.py \
               --upstream "upstream/$upstream_sbom" \
-              --upstream-file "artifacts/$asset_name" \
+              --upstream-file "upstream-aars/$asset_name" \
               --upstream-url "https://github.com/GetStream/webrtc/releases/download/$UPSTREAM_TAG/$upstream_sbom" \
               --name "io.getstream:$artifact_id" \
               --version "$VERSION" \
@@ -687,6 +799,14 @@ jobs:
         with:
           ref: ${{ needs.publish.outputs.sha }}
 
+      # Raw companions allow a later promotion of an already-prepared wrapper AAR while
+      # still verifying its original upstream SBOM. They are not Maven publication artifacts.
+      - name: Take original AAR companions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: original-upstream-aars
+          path: build/upstream-aars
+
       # Publish a GitHub release for the committed AARs. The release tag is created as part of this step.
       - name: Create GitHub release
         env:
@@ -699,8 +819,11 @@ jobs:
 
           assets=()
           coordinates=()
+          mkdir -p build/release-upstream
           while IFS=$'\t' read -r asset_name artifact_id; do
             assets+=("artifacts/$asset_name")
+            cp "build/upstream-aars/$asset_name" "build/release-upstream/upstream-$asset_name"
+            assets+=("build/release-upstream/upstream-$asset_name")
             coordinates+=("Maven coordinate: \`io.getstream:${artifact_id}:${VERSION}\`")
           done < <(jq -r '.[] | [.asset_name, .artifact_id] | @tsv' <<<"$PUBLICATIONS")
 
@@ -749,6 +872,8 @@ jobs:
               echo "Tag $RELEASE_TAG already exists"
               exit 1
             fi
+            # Incoming assets may still be raw; replace them with the exact prepared Maven AARs.
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
             gh release edit "$RELEASE_TAG" \
               --title "$RELEASE_TAG" \
               --target "${{ needs.publish.outputs.sha }}" \

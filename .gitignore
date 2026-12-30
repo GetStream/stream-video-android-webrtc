@@ -2,3 +2,7 @@
 local.properties
 .gradle
 **/build/
+
+# Python packaging tests
+__pycache__/
+*.py[cod]
