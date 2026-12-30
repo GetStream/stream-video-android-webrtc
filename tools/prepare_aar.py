@@ -16,6 +16,13 @@ import tempfile
 import zipfile
 import zlib
 
+try:
+    import lzma
+except ImportError:
+    lzma = None  # Optional in Python builds; ordinary ZIP inputs still work.
+
+ZIP_READ_ERRORS = (zlib.error, RuntimeError, EOFError) + ((lzma.LZMAError,) if lzma else ())
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / 'processor/src/main/java/org/webrtc/audio/CallRouteMonoMixer.java'
 MARKER = 'META-INF/stream-playback-processor.json'
@@ -352,5 +359,5 @@ def main():
 if __name__ == '__main__':
     try: main()
     except (ValueError, OSError, KeyError, IndexError, TypeError, struct.error,
-            subprocess.CalledProcessError, zipfile.BadZipFile, zlib.error, RuntimeError, EOFError) as error:
+            subprocess.CalledProcessError, zipfile.BadZipFile) + ZIP_READ_ERRORS as error:
         raise SystemExit('Playback processor packaging failed: ' + str(error))

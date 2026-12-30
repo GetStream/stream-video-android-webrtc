@@ -238,7 +238,7 @@ class PackagingTest(unittest.TestCase):
                 pack.prepare(prepared, final, namespace, 'missing.jar')
             self.assertEqual(prepared.read_bytes(), final.read_bytes())
 
-    def assert_malformed_aar_cli_errors(self, source):
+    def assert_malformed_aar_cli_errors(self, source, message=None):
         commands = [
             ('prepare_aar.py', ['--inspect'], 'Playback processor packaging failed:'),
             ('verify_upstream.py', ['--upstream', str(source)], 'Upstream verification failed:'),
@@ -250,6 +250,8 @@ class PackagingTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(prefix, result.stderr)
                 self.assertNotIn('Traceback', result.stderr)
+                if message:
+                    self.assertIn(message, result.stderr)
 
     def test_encrypted_and_unsupported_zip_metadata_fail_clearly(self):
         import struct
@@ -263,7 +265,29 @@ class PackagingTest(unittest.TestCase):
                 struct.pack_into('<H', blob, 8, 99)
                 struct.pack_into('<H', blob, central + 10, 99)
             source = self.work/(kind+'.aar'); source.write_bytes(blob)
-            self.assert_malformed_aar_cli_errors(source)
+            message = ('Encrypted ZIP entries are not supported' if kind == 'encrypted'
+                else 'Unsupported ZIP compression method: 99')
+            with patch.object(zipfile.ZipFile, 'read', side_effect=AssertionError('Read before metadata rejection')):
+                with self.assertRaisesRegex(ValueError, message):
+                    with pack.open_aar(source):
+                        self.fail('Accepted unsupported ZIP metadata')
+            self.assert_malformed_aar_cli_errors(source, message)
+
+    def test_corrupt_lzma_member_fails_clearly(self):
+        import lzma
+        import struct
+        stream = io.BytesIO()
+        with zipfile.ZipFile(stream, 'w', compression=zipfile.ZIP_LZMA) as archive:
+            archive.writestr('classes.jar', self.fixtures[('org.webrtc', 'supported')])
+        blob = bytearray(stream.getvalue())
+        name_size, extra_size = struct.unpack_from('<HH', blob, 26)
+        offset = 30 + name_size + extra_size
+        blob[offset + 4] = 255  # Invalid LZMA filter properties, before compressed data.
+        source = self.work/'corrupt-lzma.aar'; source.write_bytes(blob)
+        with zipfile.ZipFile(source) as archive:
+            with self.assertRaises(lzma.LZMAError):
+                archive.read('classes.jar')
+        self.assert_malformed_aar_cli_errors(source)
 
     def test_corrupt_deflate_and_truncated_archives_fail_clearly(self):
         import struct
@@ -281,8 +305,9 @@ class PackagingTest(unittest.TestCase):
         import runpy
         import sys
         import zlib
+        import lzma
         source = self.aar()
-        for error_type in [zlib.error, RuntimeError, NotImplementedError, EOFError]:
+        for error_type in [zlib.error, lzma.LZMAError, RuntimeError, NotImplementedError, EOFError]:
             for tool, extra, prefix in [('prepare_aar.py', ['--inspect'], 'Playback processor packaging failed:'),
                     ('verify_upstream.py', ['--upstream', str(source)], 'Upstream verification failed:')]:
                 with self.subTest(error=error_type.__name__, tool=tool):
@@ -292,6 +317,27 @@ class PackagingTest(unittest.TestCase):
                         with self.assertRaises(SystemExit) as failure:
                             runpy.run_path(str(ROOT/'tools'/tool), run_name='__main__')
                     self.assertIn(prefix, str(failure.exception))
+
+    def test_legacy_inputs_work_without_optional_lzma_module(self):
+        script = '''import builtins, runpy, sys
+original_import = builtins.__import__
+def without_lzma(name, *args, **kwargs):
+    if name in ('lzma', '_lzma'):
+        raise ImportError('Optional LZMA codec unavailable')
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = without_lzma
+sys.path.insert(0, sys.argv[1])
+sys.argv = sys.argv[2:]
+runpy.run_path(sys.argv[0], run_name='__main__')
+'''
+        source = self.aar(api='legacy')
+        for tool, extra in [('prepare_aar.py', ['--inspect']),
+                ('verify_upstream.py', ['--upstream', str(source)])]:
+            with self.subTest(tool=tool):
+                result = subprocess.run(['python3', '-c', script, str(ROOT/'tools'),
+                    str(ROOT/'tools'/tool), '--input', str(source), '--namespace', 'org.webrtc', *extra],
+                    capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_numeric_android_platform_selection_ignores_too_old_platforms(self):
         sdk=self.work/'sdk'

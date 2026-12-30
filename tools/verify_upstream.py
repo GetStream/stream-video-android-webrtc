@@ -4,9 +4,8 @@ import argparse
 import json
 import sys
 import zipfile
-import zlib
 
-from prepare_aar import file_sha256, verify_derived
+from prepare_aar import ZIP_READ_ERRORS, file_sha256, verify_derived
 
 
 def verify(upstream, prepared, namespace, sbom=None):
@@ -34,6 +33,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (ValueError, OSError, KeyError, TypeError, zipfile.BadZipFile,
-            zlib.error, RuntimeError, EOFError) as error:
+    except (ValueError, OSError, KeyError, TypeError, zipfile.BadZipFile) + ZIP_READ_ERRORS as error:
         sys.exit('Upstream verification failed: ' + str(error))
