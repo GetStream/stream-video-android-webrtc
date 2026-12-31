@@ -630,7 +630,7 @@ jobs:
           mv "build/staged-repo/io/getstream/$ARTIFACT_ID" build/staged-artifact/io/getstream/
 
       - name: Publish to the Stream repository
-        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@a582fc03fa9a51e4447e3dfd53c598addfdf545a # v1.11.0
+        uses: GetStream/stream-build-conventions-android/.github/actions/publish-to-stream-repo@f881c15e7995320ec84e055a145321e9e963d4bc # v1.12.0
         with:
           staged-directory: build/staged-artifact
           # Its own id: the uploads of one workflow run must not share one.
